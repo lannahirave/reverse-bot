@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Bots for RE:Verse lobbies and public matches</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ReVerse.Bots/ReVerse.Bots.csproj" />
+  </ItemGroup>
+</Project>

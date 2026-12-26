@@ -1,0 +1,6 @@
+bin/
+obj/
+artifacts/
+bot-settings.json
+.vs/
+*.user

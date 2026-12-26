@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/ReVerse.Bots/ReVerse.Bots.csproj" />
+  <Project Path="src/ReVerse.Bot/ReVerse.Bot.csproj" />
+  <Project Path="tests/ReVerse.Bots.Tests/ReVerse.Bots.Tests.csproj" />
+</Solution>

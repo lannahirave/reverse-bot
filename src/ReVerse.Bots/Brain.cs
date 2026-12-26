@@ -1,0 +1,240 @@
+namespace ReVerse.Bots;
+
+internal sealed class Brain
+{
+    private const float CreatureEye = 1.8f;
+    private const int CommandInterval = 16, HerbHealth = 200, AmmoBox = 40, StunTime = 550, HeavyStunTime = 1800;
+
+    private readonly IWorld world;
+    private readonly NavMap[] maps;
+    private readonly Action<string> log;
+    private readonly Perception perception;
+    private readonly Decision decision;
+    private readonly Motor motor;
+    private readonly Hands hands;
+    private readonly Aim aim;
+    private readonly Gait gait = new();
+    private readonly HumanTactics human;
+    private readonly CreatureTactics creature;
+
+    private long time, spawnedAt = -1, lastCommand, stunnedUntil;
+    private float facing, health, maxHealth = 500;
+    private int capsules;
+    private bool alarm, waiting, mapKnown;
+
+    public Brain(IWorld world, NavMap[] maps, int skillLevel, int seed, Action<string> log)
+    {
+        (this.world, this.maps, this.log) = (world, maps, log);
+        var skill = Skill.Level(skillLevel);
+        var random = new Random(seed);
+        Temper = (Temper)random.Next(4);
+        perception = new(world, skill, random);
+        decision = new(world, perception, skill, Temper);
+        motor = new(log);
+        hands = new(skill, random);
+        aim = new(skill, random);
+        human = new(perception, motor, hands, aim, skill, Temper, random, log);
+        creature = new(perception, motor, aim, gait, skill, random, log);
+        world.Spawned += Spawn;
+        world.Hit += Hit;
+        world.Health += left => health = left;
+        world.Magazine += (sidearm, exact, rounds) => hands.Magazine(sidearm, exact, rounds, time);
+        world.Reserve += hands.Carried;
+        world.Received += Received;
+        world.Refused += Refused;
+        world.Staggered += Staggered;
+        world.MatchOver += MatchOver;
+    }
+
+    public Temper Temper { get; }
+    public Vec3 Position => motor.Position;
+    public string State { get; private set; } = "waiting";
+    public Motor Motor => motor;
+    public Choice Goal => decision.Current;
+    public int Capsules => capsules;
+    public Hands Hands => hands;
+
+    private void Spawn(Actor self)
+    {
+        var map = motor.Map;
+        var best = maps.Select(m => (Map: m, Distance: m.Spawns.Min(s => (s - self.Position).Length))).OrderBy(m => m.Distance).FirstOrDefault();
+        if (!mapKnown && best.Map is not null && best.Distance < 2)
+        {
+            map = best.Map;
+            mapKnown = !self.Creature;
+            log($"map: {map.Name} ({map.CellCount} floor cells, {map.Items.Length} item spots); temper: {Temper}");
+        }
+        else if (map is null) log("unknown map: the bot can aim and shoot but not walk");
+        motor.Place(map, self.Position);
+        facing = Angle.Wrap(self.Heading);
+        aim.Reset(facing);
+        hands.Reset(self.Prefab, time);
+        human.Reset();
+        decision.Reset();
+        maxHealth = self.Creature ? 500 : self.MaxHealth;
+        (spawnedAt, lastCommand, health, alarm, stunnedUntil) = (-1, 0, maxHealth, false, 0);
+        if (!self.Creature) capsules = 0;
+    }
+
+    private void MatchOver()
+    {
+        (mapKnown, capsules) = (false, 0);
+        motor.Place(null, motor.Position);
+        herbs.Clear();
+    }
+
+    private void Hit(int attacker, int victim, int damage)
+    {
+        perception.Hit(time, attacker, victim, motor.Position);
+        if (attacker == world.OwnSlot && victim != attacker) { hands.Landed(); creature.Landed(victim, damage, time); }
+        if (victim != world.OwnSlot) return;
+        if (world.Own is { } self && self.Protected(time)) damage = 0;
+        health -= damage;
+        creature.Hurt(damage, time);
+        if (attacker == victim) return;
+        human.Hurt();
+        alarm |= decision.Current.Contact?.Actor.Slot != attacker;
+    }
+
+    private readonly Dictionary<int, int> herbs = [];
+    private void WatchHerbs()
+    {
+        if (motor.Map is not { } map) return;
+        foreach (var (spot, what) in world.Items)
+        {
+            if (spot >= map.Items.Length || map.Items[spot].Kind != Item.Herb) continue;
+            if (what == 0 && herbs.GetValueOrDefault(spot) != 0) perception.Herb(map.Items[spot].Position, HerbHealth);
+            herbs[spot] = what;
+        }
+    }
+
+    private void Received(Item item)
+    {
+        log($"picked up: {item}");
+        switch (item)
+        {
+            case Item.Virus: capsules = Math.Min(capsules + 1, 2); break;
+            case Item.Herb: health = Math.Min(maxHealth, health + HerbHealth); break;
+            case Item.Ammo: hands.Found(AmmoBox); break;
+        }
+    }
+
+    private void Refused(Item item)
+    {
+        if (item == Item.Virus) capsules = 2;
+        if (item == Item.Herb) health = maxHealth;
+        if (motor.Map is { } map && map.Items.Length > 0)
+            motor.GiveUp(map.Items.Where(i => i.Kind == item).MinBy(i => (i.Position - motor.Position).Length).Position, time + 15000);
+    }
+
+    private void Staggered(Vec3 place, bool heavy)
+    {
+        if ((place - motor.Position).Flat is > 0.3f and < 6) motor.Correct(place);
+        if (world.Own is { Creature: true }) motor.Halt();
+        creature.Interrupt();
+        hands.Drop(time);
+        stunnedUntil = Math.Max(stunnedUntil, time + (heavy ? HeavyStunTime : StunTime));
+    }
+
+    public UserCommand? Think(long now)
+    {
+        time = now;
+        WatchHerbs();
+        if (world.Own is not { } self || world.Ended) { State = "waiting"; return null; }
+        if (lastCommand != 0 && now - lastCommand < CommandInterval) return null;
+        var seconds = lastCommand == 0 ? 0 : Math.Clamp((now - lastCommand) / 1000f, 0, 0.1f);
+        lastCommand = now;
+        var first = spawnedAt < 0;
+        if (first)
+        {
+            spawnedAt = now;
+            perception.Reset(now);
+            waiting = !world.Fighting;
+            creature.Reset(self, now);
+        }
+        else motor.Settle(seconds);
+
+        hands.Tick(now);
+        hands.Body = facing;
+        var order = default(Order);
+        if (world.Fighting && self.Alive && !first)
+        {
+            if (waiting) { waiting = false; perception.Reset(now); }
+            if (perception.Update(now, seconds, motor.Position, aim.Look, motor.Map))
+            {
+                var share = self.Creature ? creature.Health : Math.Clamp(health / maxHealth, 0, 1);
+                human.Health = share;
+                if (decision.Update(now, motor.Position, new(self.Creature, share,
+                    hands.Dual || human.Pistol ? hands.Full : hands.RifleRounds,
+                    hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000), motor, alarm))
+                    if (self.Creature) creature.Switch(); else human.Switch();
+                alarm = false;
+            }
+            if (now < stunnedUntil) gait.Walk(false, now, 1);
+            else order = self.Creature ? creature.Run(decision.Current, now, seconds, ref facing) : human.Run(decision.Current, now, seconds);
+            State = self.Creature ? creature.State : human.State;
+        }
+        else
+        {
+            hands.Drop(now);
+            creature.Stop();
+            motor.Halt();
+            State = !self.Alive ? "dead" : world.Fighting ? "spawned" : "waiting for the fight";
+        }
+
+        var step = motor.Walk(order.Wish, order.Speed, order.Gain == 0 ? 15 : order.Gain, seconds);
+        return self.Creature ? Creature(now, step, first) : Human(now, step, order, first, seconds);
+    }
+
+    private UserCommand Human(long now, Vec3 step, Order order, bool first, float seconds)
+    {
+        var moving = step.Flat > 0.0005f;
+        var dodging = hands.Dodging(now);
+        var hold = !dodging && (order.Aiming || hands.Trigger is Trigger.Attack or Trigger.Skill1Upper or Trigger.Skill2Upper);
+        if (hold) facing = aim.Look;
+        else if (moving && !dodging)
+            facing = Angle.Turn(facing, step.Heading, 12 * seconds);
+        var eye = motor.Position + new Vec3(0, Perception.EyeHeight, 0);
+        return new UserCommand
+        {
+            Time = now - spawnedAt + 4,
+            Position = motor.Position,
+            Facing = facing,
+            MovePower = moving ? 1 : 0,
+            MoveHeading = dodging ? hands.DodgeHeading : moving ? step.Heading : facing,
+            Look = aim.Look,
+            Hold = hold,
+            Eye = eye,
+            Aim = hold ? aim.Point(eye, order.Target, hands.Burst, now) : default,
+            Intent = dodging ? hands.DodgeStarts(now) ? Intent.Jog : Intent.Idle
+                : hold ? moving ? Intent.HoldWalk | Intent.Focus : Intent.Hold | Intent.Focus : moving ? Intent.Jog : Intent.Idle,
+            Trigger = hands.Trigger,
+            TriggerId = hands.TriggerId,
+            Skills = hands.Skills,
+            WeaponSync = now - spawnedAt < 20 ? 0 : hands.WeaponSync,
+            Spread = first ? 0 : hands.Spread
+        };
+    }
+
+    private UserCommand Creature(long now, Vec3 step, bool first)
+    {
+        var walking = (gait.Word & 1) != 0;
+        var eye = motor.Position + new Vec3(0, CreatureEye, 0);
+        return new UserCommand
+        {
+            Time = now - spawnedAt + 4,
+            Creature = true,
+            Position = motor.Position,
+            Facing = facing,
+            MovePower = walking ? 1 : 0,
+            MoveHeading = walking && step.Flat > 0.0005f ? step.Heading : facing,
+            Look = aim.Look,
+            Hold = creature.Aiming,
+            Eye = eye,
+            Aim = creature.Aiming ? aim.Point(eye, creature.Victim, 0, now, creature.Lead) : default,
+            WeaponSync = now - spawnedAt < 20 ? 0 : hands.WeaponSync,
+            SpeedRate = creature.SpeedRate,
+            CreatureActions = first ? (ushort)0 : gait.Word
+        };
+    }
+}

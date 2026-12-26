@@ -1,0 +1,561 @@
+using System.Diagnostics;
+
+namespace ReVerse.Bots;
+
+internal sealed class Arena
+{
+    private const int Tick = 16;
+
+    private sealed class Member(Arena arena, int slot) : IWorld
+    {
+        public IEnumerable<Actor> Actors => arena.members.Where(m => m.Own is not null).Select(m => m.Own!);
+        public Actor? Own { get; set; }
+        public int OwnSlot => slot;
+        public bool Fighting => arena.now > 1500;
+        public bool Ended => false;
+        public IReadOnlyDictionary<int, int> Items => arena.items;
+        public event Action<Actor>? Spawned;
+        public event Action<int, int, int>? Hit;
+        public event Action<Item>? Received, Refused;
+        public event Action<int>? Health;
+        public event Action<bool, bool, int>? Magazine;
+        public event Action<int>? Reserve;
+        public event Action<Vec3, bool>? Staggered;
+        public event Action? MatchOver { add { } remove { } }
+
+        public required Brain Brain { get; set; }
+        public int Guard;
+        public int Life, Rounds, Carried, Capsules, Kills, Deaths, Shots, Hits, Empty, Dodges, Pistol;
+        public bool Sidearm;
+        public long DrawnAt;
+        public float Left, Full, Energy;
+        public int Action;
+        public long AttackAt = -1, PressedAt, KeyUntil, EnergyAt, StaminaAt;
+        public float Stamina;
+        public Survivor Who = Survivor.Jill;
+        public Vec3 Before;
+        public float Faced, RollSum, RollShort = 99, RollMost;
+        public int Rolls;
+        public bool Dual, Changed;
+        public int Pair;
+        public long DualAt, PairLoadAt = -1, BlowAt = -10000, RollAt = -10000;
+        public Vec3 RollFrom;
+        public float RollBody, RollLength;
+        public readonly long[] SkillAt = new long[2];
+        public Trigger Trigger;
+        public UserCommand? Command;
+        public Goal Goal;
+        public readonly Dictionary<Ability, long> UsedAt = [];
+        public Ability? Doing;
+        public int Blow;
+        public bool Jogged;
+        public long StunnedUntil, ReadyAt;
+        public long ThrownAt = -10000, SpawnAt, BornAt, SafeUntil, BusyUntil, ReloadAt = -1, WalkSince, StillSince, SentAt;
+        public ushort Word;
+        public byte TriggerId;
+        public int Fire = -1;
+        public Vec3 Last, Still;
+        public Form? Form;
+        public long Moved;
+        public readonly Dictionary<string, int> Counts = [];
+        public readonly Dictionary<string, long> States = [];
+        public void Count(string what, int by = 1) => Counts[what] = Counts.GetValueOrDefault(what) + by;
+
+        public void Spawn(Actor actor) { Own = actor; Spawned?.Invoke(actor); }
+        public void Tell(int attacker, int victim, int damage) => Hit?.Invoke(attacker, victim, damage);
+        public void Take(Item item) { Count(item.ToString()); Received?.Invoke(item); }
+        public void Refuse(Item item) => Refused?.Invoke(item);
+        public void Tell(int health) => Health?.Invoke(health);
+        public void Correct() => Magazine?.Invoke(Sidearm, true, Sidearm ? Pistol : Rounds);
+        public void TakeBack(int rounds) => Magazine?.Invoke(Sidearm, false, -rounds);
+        public void Carry(int rounds) => Reserve?.Invoke(rounds);
+        public void Throw(Vec3 place, bool heavy) => Staggered?.Invoke(place, heavy);
+    }
+
+    private readonly NavMap map;
+    private readonly Member[] members;
+    private readonly Random random;
+    private readonly Dictionary<int, int> items = [];
+    private readonly Dictionary<int, long> refill = [];
+    private readonly List<(long At, Action Run)> timers = [];
+    private readonly Dictionary<string, (int Count, string Example)> faults = [];
+    private readonly TextWriter output;
+    private readonly bool verbose;
+    private readonly int skill;
+    private long now;
+
+    private readonly Survivor[] characters;
+
+    public Arena(NavMap map, int skill, int bots, int seed, bool verbose, Survivor[]? characters, TextWriter output)
+    {
+        (this.map, this.verbose, this.skill, this.output, random) = (map, verbose, skill, output, new Random(seed));
+        this.characters = characters ?? [Survivor.Jill];
+        members = new Member[bots];
+        for (var i = 0; i < bots; i++)
+        {
+            var slot = i;
+            var member = members[i] = new Member(this, i) { Brain = null!, Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3 };
+            member.Brain = new Brain(member, [map], skill, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); });
+        }
+        for (var i = 0; i < map.Items.Length; i++) if (random.Next(5) < 2) items[i] = Content(i);
+    }
+
+    private int Content(int spot) => map.Items[spot].Kind switch { Item.Virus => 1, Item.Herb => 3, Item.Ammo => 21, _ => 25 };
+
+    private void Fault(string what, Member m, string detail)
+    {
+        var (count, example) = faults.GetValueOrDefault(what);
+        faults[what] = (count + 1, example ?? $"{now / 1000f:0.00} slot {m.OwnSlot} {m.Own?.Prefab.Split('/')[^1]} '{m.Brain.State}' at {m.Last}: {detail}");
+        if (verbose) output.WriteLine($"{now / 1000f,8:0.00} FAULT [{m.OwnSlot}] {what}: {detail}");
+    }
+
+    public int Run(int seconds)
+    {
+        foreach (var m in members) Spawn(m);
+        var thinking = new Stopwatch();
+        var commands = 0L;
+        for (now = 0; now < seconds * 1000L; now += 8)
+        {
+            foreach (var timer in timers.Where(t => t.At <= now).ToArray()) { timers.Remove(timer); timer.Run(); }
+            foreach (var (spot, at) in refill.ToArray()) if (at <= now) { refill.Remove(spot); items[spot] = Content(spot); }
+            foreach (var m in members)
+            {
+                if (m.Own is null && m.SpawnAt > 0 && now >= m.SpawnAt) Spawn(m);
+                thinking.Start();
+                var command = m.Brain.Think(now);
+                thinking.Stop();
+                if (command is null || m.Own is null) continue;
+                if (!m.Own.Alive) { Dead(m, command); continue; }
+                commands++;
+                Check(m, command);
+                if (m.Own is { Alive: true }) Play(m, command);
+                if (m.Form is null) Roll(m, command);
+                (m.Before, m.Faced) = (command.Position, command.Facing);
+            }
+        }
+        output.WriteLine($"{map.Name}: {members.Length} bots, {seconds} s played, {commands} commands, {thinking.Elapsed.TotalMilliseconds * 1000 / Math.Max(1, commands):0} us each");
+        foreach (var m in members)
+        {
+            output.WriteLine($"  slot {m.OwnSlot} ({m.Brain.Temper}): {m.Kills} kills, {m.Deaths} deaths, {m.Shots} shots, {m.Hits} hits, {m.Dodges} dodges, {m.Brain.Motor.Stalls} replans, " +
+                $"walked {m.Moved / 1000} m; " + string.Join(", ", m.Counts.OrderBy(c => c.Key).Select(c => $"{c.Key} {c.Value}")));
+            var total = Math.Max(1, m.States.Values.Sum());
+            output.WriteLine("      " + string.Join(", ", m.States.Where(s => s.Value * 100 / total > 0).OrderByDescending(s => s.Value).Select(s => $"{s.Key} {s.Value * 100 / total}%")));
+        }
+        if (members.Sum(m => m.Rolls) is var rolls and > 0) output.WriteLine($"  dodges: {rolls} measured, {members.Sum(m => m.RollSum) / rolls:0.00} m on average, {members.Min(m => m.RollShort):0.00} to {members.Max(m => m.RollMost):0.00}");
+        foreach (var (what, (count, example)) in faults) output.WriteLine($"  FAULT {what}: {count} times, first: {example}");
+        var stalls = members.Sum(m => m.Brain.Motor.Stalls);
+        var good = faults.Count == 0 && members.Sum(m => m.Kills) > 0;
+        output.WriteLine($"ARENA {(good ? "PASS" : "FAIL")} {map.Name}: {members.Sum(m => m.Kills)} kills, {faults.Sum(f => f.Value.Count)} faults, {stalls} replans");
+        return good ? 0 : 1;
+    }
+
+    private static readonly string[][] Forms = [["FatMolded"], ["HunterGamma", "JackBaker", "Lycan"], ["Nemesis", "SuperTyrant"]];
+
+    private void Spawn(Member m)
+    {
+        var creature = m.Life > 0 && m.Form is null;
+        var place = map.Spawns.OrderByDescending(s => members.Where(o => o.Own is not null && o != m).Select(o => (o.Last - s).Flat).DefaultIfEmpty(99).Min() + random.NextSingle() * 25).First();
+        if (creature && map.Nearest(m.Last, 0.9f, map.Nearest(map.Spawns[0])) is >= 0 and var grave) place = map.Center(grave);
+        if (!creature) m.Who = characters[random.Next(characters.Length)];
+        var name = creature ? Forms[m.Capsules] is var f ? f[random.Next(f.Length)] : "" : m.Who.Prefab[0];
+        m.Form = creature ? Form.Of(name) : null;
+        m.Life++;
+        (m.Full, m.Energy) = (m.Form?.Health ?? 500, 100);
+        (m.Stamina, m.StaminaAt) = (m.Who.Stamina, now);
+        (m.SkillAt[0], m.SkillAt[1]) = (now + m.Who.First.Cooldown * 500L, now + m.Who.Second.Cooldown * 500L);
+        m.Left = m.Full;
+        (m.Pistol, m.Sidearm, m.DrawnAt) = (m.Who.Sidearm.Magazine, false, now - 5000);
+        (m.AttackAt, m.KeyUntil, m.EnergyAt, m.Trigger) = (-1, 0, now, Trigger.None);
+        m.Action++;
+        m.UsedAt.Clear();
+        (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0);
+        (m.Doing, m.StunnedUntil, m.ReadyAt) = (null, 0, 0);
+        (m.Dual, m.Changed, m.DualAt, m.PairLoadAt) = (false, true, -100000, -1);
+        if (!creature) m.Capsules = 0;
+        (m.BornAt, m.WalkSince, m.StillSince, m.SentAt, m.Last, m.Still) = (now, now, now, now, place, place);
+        m.Spawn(new Actor { Slot = m.OwnSlot, Generation = m.Life, Position = place, MovedAt = now, SpawnedAt = now,
+            ProtectedUntil = now + Actor.SpawnProtection(creature, m.Guard),
+            Prefab = creature ? $"Character/BOW/{name}/Prefab/PREF_BOW_{name}.pfb" : $"Character/Player/{name}/Prefab/PREF_Pl_{name}.pfb" });
+        if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] spawns as {name}");
+    }
+
+    private void Check(Member m, UserCommand c)
+    {
+        var seconds = Math.Max(1, now - m.SentAt) / 1000f;
+        var step = (c.Position - m.Last).Flat;
+        if (now > m.BornAt && now - m.ThrownAt > 1500)
+        {
+            if (step > 11.5f * seconds + 0.03f) Fault("jump", m, $"{step:0.00} m in {seconds:0.000} s");
+            var cell = map.Nearest(c.Position, 0.3f);
+            if (cell < 0 || (map.Center(cell) - c.Position).Flat > 0.55f || now - m.BornAt > 1500 && MathF.Abs(map.Center(cell).Y - c.Position.Y) > 0.6f) Fault("off the floor", m, $"{c.Position}");
+        }
+        var state = m.Brain.State;
+        m.States[state] = m.States.GetValueOrDefault(state) + now - m.SentAt;
+        if (m.Goal == Goal.Reload && m.Brain.Goal.Goal != Goal.Reload) m.StillSince = now;
+        m.Goal = m.Brain.Goal.Goal;
+        if ((c.Position - m.Still).Flat > 0.5f || now < 2000) (m.Still, m.StillSince) = (c.Position, now);
+        else if (now - m.StillSince > (m.Form is not null || m.Brain.Goal.Goal == Goal.Reload ? 8000 : 4000)) { Fault("stands around", m, $"goal {m.Brain.Goal.Goal} {m.Brain.Goal.Spot}, {m.Brain.Motor}"); m.StillSince = now; }
+
+        if (m.Form is { } form)
+        {
+            var word = c.CreatureActions;
+            var (was, sub) = (m.Word, word & 0x7f00);
+            if (word != was) { if ((was & 0x7f00) != sub) { Walked(m, was, word, form); m.WalkSince = now; } }
+            else if (sub == 0x200 && now - m.WalkSince > 1100) { Fault("slides in the walk start", m, $"{now - m.WalkSince} ms"); m.WalkSince = now; }
+            if (now - m.BornAt < 1300 && (word != 0 || step > 0.01f)) Fault("acts during the transformation", m, $"{word:x}");
+            if ((word & 0x600) != 0 && now < m.StunnedUntil - 40) Fault("walks while it is thrown", m, $"{m.StunnedUntil - now} ms");
+            if ((word & 0x600) != 0 && (word & 0x34) == 0 && now < m.BusyUntil - 40 && m.Doing is { Walking: false }) Fault("walks during an attack", m, $"{m.Doing.Name}, {m.BusyUntil - now} ms");
+            if (word == 0 && (now > m.BusyUntil || now < m.StunnedUntil) && now - m.ThrownAt > 100 && step / seconds > 0.6f) Fault("slides without walking", m, $"{step / seconds:0.0} m/s");
+        }
+        m.Moved += (long)(step * 1000);
+        if (m.Own is { } own && now - own.MovedAt >= 33 && step >= 0)
+        {
+            var elapsed = now - own.MovedAt;
+            if ((c.Position - own.Position).Length > 0.002f)
+            {
+                own.Velocity = elapsed < 1000 ? (c.Position - own.Position) * (1000f / elapsed) * 0.5f + own.Velocity * 0.5f : default;
+                (own.Position, own.MovedAt) = (c.Position, now);
+            }
+        }
+        (m.Last, m.SentAt) = (c.Position, now);
+    }
+
+    private void Dead(Member m, UserCommand c)
+    {
+        if (c.Trigger != Trigger.None || c.CreatureActions != 0 || c.Hold || c.MovePower != 0 || (c.Position - m.Last).Flat > 0.02f && now - m.ThrownAt > 1500)
+            Fault("acts while dead", m, $"{c.Trigger} {c.CreatureActions:x} {(c.Position - m.Last).Flat:0.00} m");
+        m.Last = c.Position;
+    }
+
+    private void Walked(Member m, ushort was, ushort word, Form form)
+    {
+        int from = was >> 8 & 0x7f, to = word >> 8 & 0x7f;
+        var pressed = ((was | word) & 0x34) != 0;
+        var good = to switch { 2 => from is 0 or 8 || pressed, 4 => from == 2 && now - m.WalkSince >= form.StartTime - 40,
+            8 => from == 4 || from == 2 && now - m.WalkSince >= form.StartTime - 40, _ => from is 8 or 0 || pressed };
+        if (!good) Fault("walk in the wrong order", m, $"{was:x4} -> {word:x4} after {now - m.WalkSince} ms");
+    }
+
+    private void Play(Member m, UserCommand c)
+    {
+        if (m.Form is { } form) { Creature(m, c, form); return; }
+        var (pistolWord, rifleWord) = (0x100u | (uint)m.Who.Sidearm.Index, 0x200u | (uint)m.Who.Primary.Index);
+        Dual(m, c);
+        if (m.Dual) (pistolWord, rifleWord) = (0x20d, 0x20d);
+        if (c.WeaponSync != 0 && (c.WeaponSync & 0xffff) is var word && word != pistolWord && word != rifleWord)
+            Fault("a weapon the character does not carry", m, $"{word:x4} for {m.Who.Name}, the bot thinks {m.Brain.Hands.Who.Name}");
+        if (!m.Dual && c.WeaponSync != 0 && (c.WeaponSync & 0xffff) == pistolWord != m.Sidearm)
+        {
+            (m.Sidearm, m.DrawnAt, m.ReloadAt) = (!m.Sidearm, now, -1);
+            m.Count(m.Sidearm ? "pistol drawn" : "rifle drawn");
+        }
+        if (m.Sidearm && m.ReloadAt >= 0 && now >= m.ReloadAt) (m.Pistol, m.ReloadAt) = (m.Who.Sidearm.Magazine, -1);
+        if (m.ReloadAt >= 0 && now >= m.ReloadAt)
+        {
+            var load = Math.Min(m.Who.Primary.Magazine - m.Rounds, m.Carried);
+            (m.Rounds, m.Carried, m.ReloadAt) = (m.Rounds + load, m.Carried - load, -1);
+        }
+        if (m.ReloadAt < 0 && !m.Dual && c.Trigger != Trigger.Reload && random.Next(400) == 0) m.Correct();
+        var held = (int)(c.WeaponSync >> 24);
+        if (c.WeaponSync != 0 && held > (m.Dual ? Hands.DualRounds : m.Sidearm ? m.Who.Sidearm.Magazine : m.Who.Primary.Magazine)) Fault("impossible magazine", m, $"{c.WeaponSync:x8}");
+        if (c.Trigger == Trigger.Attack && !c.Hold) Fault("fires without aiming", m, "");
+        if (c.TriggerId != m.TriggerId)
+        {
+            if (c.Trigger == Trigger.Attack)
+            {
+                if (m.Trigger == Trigger.Attack && !(Skill.Level(skill).Spray && (m.Dual || !m.Sidearm))) Fault("automatic fire", m, $"skill {skill}");
+                if (now - m.AttackAt < (m.Dual ? 145 : 80)) Fault("fires too fast", m, $"{now - m.AttackAt} ms");
+                m.AttackAt = now;
+            }
+            m.Trigger = c.Trigger;
+            m.TriggerId = c.TriggerId;
+            if (c.Trigger == Trigger.ChangeWeapon) m.Changed = true;
+            if (c.Trigger == Trigger.Reload && now - m.DrawnAt < 1000) Fault("reloads while drawing", m, "");
+            if (c.Trigger == Trigger.Reload && m.Dual) { m.PairLoadAt = now + 1350; m.Count("pair reloads"); }
+            else if (c.Trigger == Trigger.Reload) { m.ReloadAt = now + 2400; m.Count("reloads"); }
+            if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {c.Trigger} real {m.Rounds}+{m.Carried} word {c.WeaponSync >> 24} thinks {m.Brain.Hands.Rounds}+{m.Brain.Hands.Reserve}");
+            if (c.Trigger == Trigger.Dodge)
+            {
+                m.Stamina = Math.Min(m.Who.Stamina, m.Stamina + (now - m.StaminaAt) / (float)m.Who.Charge);
+                m.StaminaAt = now;
+                if (m.Stamina < 0.98f) Fault("dodges without stamina", m, $"{m.Stamina:0.00} points");
+                m.Stamina -= 1;
+                if (now - m.BlowAt < 400) Fault("dodges out of its own blow", m, $"{now - m.BlowAt} ms");
+            }
+            if (c.Trigger is Trigger.Skill1 or Trigger.Skill2 or Trigger.Skill1Upper or Trigger.Skill2Upper) UseSkill(m, c);
+            if (c.Trigger == Trigger.Dodge)
+            {
+                var side = MathF.Abs(Angle.Wrap(c.MoveHeading - m.Faced)) / (MathF.PI / 2) % 1;
+                (m.RollAt, m.RollFrom, m.RollBody, m.RollLength) = (now, m.Before, m.Faced, 5.28f * MathF.Sqrt((1 - side) * (1 - side) + side * side));
+            }
+            if (c.Trigger == Trigger.Dodge) { m.Dodges++; (m.SafeUntil, m.ReloadAt, m.PairLoadAt) = (now + 450, -1, -1); }
+            if (c.Trigger == Trigger.Attack && (int)(c.Spread >> 12 & 15) != m.Fire)
+            {
+                m.Fire = (int)(c.Spread >> 12 & 15);
+                Shoot(m, c);
+            }
+        }
+        for (var i = 0; i < map.Items.Length; i++)
+        {
+            var (kind, place) = map.Items[i];
+            if (items.GetValueOrDefault(i) == 0 || (place - c.Position).Flat > 0.95f || MathF.Abs(place.Y - c.Position.Y) > 1.7f) continue;
+            if (kind == Item.SuperWeapon) continue;
+            if (kind == Item.Virus && m.Capsules == 2 || kind == Item.Herb && m.Left >= m.Full) { if (now % 800 < 16) m.Refuse(kind); continue; }
+            items[i] = 0;
+            refill[i] = now + 25000;
+            if (kind == Item.Virus) m.Capsules++;
+            if (kind == Item.Herb) m.Left = Math.Min(m.Full, m.Left + 200);
+            m.Take(kind);
+            if (kind == Item.Ammo) { m.Carried += 40; m.Carry(m.Carried); }
+        }
+    }
+
+    private void Roll(Member m, UserCommand c)
+    {
+        var t = now - m.RollAt;
+        if (t > 760 || now - m.ThrownAt < 1500) return;
+        if (t < 735 && c.Intent is Intent.Idle && MathF.Abs(Angle.Wrap(c.Facing - m.RollBody)) > 0.01f) { Fault("turns during a dodge", m, $"{Angle.Wrap(c.Facing - m.RollBody):0.00} after {t} ms"); m.RollAt = -10000; return; }
+        if (t < 735) return;
+        var way = (c.Position - m.RollFrom).Flat;
+        m.RollAt = -10000;
+        if (way > m.RollLength + 0.12f) Fault("dodges too far", m, $"{way:0.00} m instead of {m.RollLength:0.00}");
+        (m.Rolls, m.RollSum, m.RollMost, m.RollShort) = (m.Rolls + 1, m.RollSum + way, Math.Max(m.RollMost, way), Math.Min(m.RollShort, way));
+    }
+
+    private void Shoot(Member m, UserCommand c)
+    {
+        m.Shots++;
+        if (m.Dual)
+        {
+            if (now - m.DualAt < 800) Fault("fires while drawing", m, "the pair");
+            if (m.PairLoadAt >= 0 || m.Pair <= 0) { m.Empty++; Fault("fires an empty weapon", m, $"pair {m.Pair}, loaded in {m.PairLoadAt - now}"); return; }
+            if ((int)(c.WeaponSync >> 24) > m.Pair) Fault("claims more rounds than it has", m, $"{c.WeaponSync >> 24}, pair {m.Pair}");
+            m.Pair--;
+            m.Count("pair shots");
+        }
+        else if (now - m.DrawnAt < 1000 && now - m.DualAt > 1000) { Fault("fires while drawing", m, ""); return; }
+        else if ((m.Sidearm ? m.Pistol : m.Rounds) <= 0 || m.ReloadAt >= 0) { m.Empty++; if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] empty shot, real {m.Rounds}+{m.Carried}, thinks {m.Brain.Hands.Rounds}+{m.Brain.Hands.Reserve}, reload {m.ReloadAt - now}"); Fault("fires an empty weapon", m, $"real {m.Rounds}+{m.Carried} pistol {m.Pistol}, reload {(m.ReloadAt < 0 ? 0 : m.ReloadAt - now)}"); return; }
+        else if ((int)(c.WeaponSync >> 24) > (m.Sidearm ? m.Pistol : m.Rounds)) Fault("claims more rounds than it has", m, $"{c.WeaponSync >> 24}, real {m.Rounds}");
+        if (m.Dual) { }
+        else if (m.Sidearm) { m.Pistol--; m.Count("pistol shots"); } else m.Rounds--;
+        if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
+        var ray = (c.Aim - c.Eye) * (1 / Math.Max(0.01f, (c.Aim - c.Eye).Length));
+        if (Target(m, c.Eye, ray, 60) is { } victim) { m.Hits++; Damage(m, victim, m.Dual || m.Sidearm ? 45 : 24, false); }
+    }
+
+    private void Dual(Member m, UserCommand c)
+    {
+        var (bit, word) = ((c.Skills & 0x10) != 0, (c.WeaponSync & 0xffff) == 0x20d);
+        if (bit != word) Fault("dual wield: skill bit and weapon word do not match", m, $"{c.Skills:x} {c.WeaponSync:x8}");
+        if (!m.Changed && now - Math.Max(m.DualAt, m.DrawnAt) > 60 && c.Trigger is Trigger.None) { m.Changed = true; Fault("dual wield: no ChangeWeapon after it", m, ""); }
+        if (m.Dual && m.PairLoadAt >= 0 && now >= m.PairLoadAt) (m.Pair, m.PairLoadAt) = (Hands.DualRounds, -1);
+        if (m.Dual && now - m.DualAt > Hands.DualTime + 60) Fault("dual wield: too long", m, $"{now - m.DualAt} ms");
+        if (word == m.Dual) return;
+        m.Changed = false;
+        if (word)
+        {
+            var slot = m.Who.First.Kind == SkillKind.Dual ? 0 : 1;
+            if ((slot == 0 ? m.Who.First : m.Who.Second).Kind != SkillKind.Dual) Fault("a weapon the character does not carry", m, $"the pair for {m.Who.Name}");
+            if (now < m.SkillAt[slot] - 20) Fault("uses a skill during its cooldown", m, $"dual wield, {m.SkillAt[slot] - now} ms early");
+            (m.Dual, m.DualAt, m.Pair, m.PairLoadAt, m.ReloadAt) = (true, now, Hands.DualRounds, -1, -1);
+            m.Count("dual wield");
+            return;
+        }
+        (m.Dual, m.DualAt, m.SkillAt[0], m.SkillAt[1]) = (false, now, m.Who.First.Kind == SkillKind.Dual ? now + 12000 : m.SkillAt[0], m.Who.Second.Kind == SkillKind.Dual ? now + 12000 : m.SkillAt[1]);
+        m.DrawnAt = now - 500;
+    }
+
+    private Member? Target(Member m, Vec3 eye, Vec3 ray, float reach)
+    {
+        (Member? best, var least) = (null, reach);
+        foreach (var o in members)
+        {
+            if (o == m || o.Own is not { Alive: true }) continue;
+            var line = o.Last + new Vec3(0, 0.95f, 0) - eye;
+            var along = line.X * ray.X + line.Y * ray.Y + line.Z * ray.Z;
+            if (along < 0 || along > least) continue;
+            var miss = line - ray * along;
+            var wide = o.Form is null ? 0.3f : 0.5f;
+            if (miss.Flat < wide && MathF.Abs(miss.Y) < 0.9f && map.Clear(eye, o.Last + new Vec3(0, 1.1f, 0))) (best, least) = (o, along);
+        }
+        return best;
+    }
+
+    private void Creature(Member m, UserCommand c, Form form)
+    {
+        m.Command = c;
+        m.Energy = Math.Min(100, m.Energy + (now - m.EnergyAt) / 1000f * form.Energy);
+        m.EnergyAt = now;
+        if (now - m.BornAt > 120000) { Kill(null, m); return; }
+        var pressed = c.CreatureActions & ~m.Word & 0x34;
+        if ((m.Word & ~c.CreatureActions & 0x34) != 0 && now < m.KeyUntil - 20) Fault("lets a key go too early", m, $"{m.KeyUntil - now} ms");
+        var walking = (m.Word & 0x600) != 0;
+        m.Word = c.CreatureActions;
+        if (pressed == 0) return;
+        var a = form.Abilities.First(a => a.Bit == pressed);
+        if (now < m.StunnedUntil - 40) { Fault("attacks while it is thrown", m, a.Name); return; }
+        var next = now < m.BusyUntil - 40;
+        if (next && (m.Doing != a || a.Chain == 0 || m.Jogged || m.Blow >= a.Blows)) { Fault("presses a key while busy", m, $"{a.Name} during {m.Doing?.Name} {m.Blow}"); return; }
+        if (next && now - m.PressedAt < a.Chain - 30) { Fault("combo too early", m, $"{now - m.PressedAt} ms"); return; }
+        if (!next && now < m.ReadyAt - 40) { Fault("attacks before the last one is over", m, $"{a.Name}, {m.ReadyAt - now} ms"); return; }
+        if (m.Energy < a.Cost - 1) Fault("not enough energy", m, $"{a.Name}: {m.Energy:0} of {a.Cost}");
+        if (m.UsedAt.TryGetValue(a, out var used) && now - used < a.Again - 20) Fault("uses an ability during its cooldown", m, a.Name);
+        (m.Energy, m.UsedAt[a], m.PressedAt, m.KeyUntil) = (m.Energy - a.Cost, now, now, now + a.Hold);
+        if (a.Use == Use.Combo && !members.Any(o => o != m && o.Own is { Alive: true } && (o.Last - m.Last).Flat < 4)) Fault("strikes at nobody", m, a.Name);
+        (m.Doing, m.Jogged, m.Blow) = (a, !next && walking, next ? m.Blow + 1 : 1);
+        m.BusyUntil = now + (m.Jogged && a.Jogging > 0 ? a.Jogging : m.Blow == a.Blows ? a.Last : a.Time) + 20;
+        m.ReadyAt = a.Walking ? 0 : Math.Max(m.BusyUntil, now + a.Idle);
+        m.Count(a.Name);
+        m.StillSince = now;
+        var (life, action) = (m.Life, ++m.Action);
+        if (a.Use == Use.Rush) { timers.Add((now + Form.RushRun, () => Run(m, life, action, now + Form.RushLongest))); return; }
+        timers.Add((now + (a.Use == Use.Explode ? 300 : a.Hold > 0 ? a.Hold + 100 : a.Use == Use.Leap ? a.Impact : 380), () =>
+        {
+            if (m.Life != life || m.Own is not { Alive: true } || a.Use != Use.Explode && m.Action != action) return;
+            var ray = m.Command!.Aim - m.Command.Eye;
+            if (a.Flight > 0 && !m.Command.Hold) { Fault("throws without aiming", m, a.Name); return; }
+            foreach (var o in members)
+            {
+                if (o == m || o.Own is not { Alive: true } || now < o.SafeUntil) continue;
+                var line = o.Last - m.Last;
+                var off = MathF.Abs(Angle.Wrap(line.Heading - c.Facing));
+                var hit = a.Use switch
+                {
+                    Use.Boost => false,
+                    Use.Explode => line.Flat < 2.3f,
+                    Use.Shot => line.Flat < a.Far && (ray.Flat < 0.01f ? 9 : MathF.Abs(Angle.Wrap((line + o.Own.Velocity * (line.Flat / a.Flight)).Heading - ray.Heading))) * line.Flat < 1.3f && Perception.CanSee(map, m.Last, o.Last),
+                    Use.Wave => line.Flat < a.Far && off < 0.35f && Perception.CanSee(map, m.Last, o.Last),
+                    Use.Leap => line.Flat < 2.2f,
+                    _ => line.Flat < 1.9f && off < 0.9f
+                } && MathF.Abs(line.Y) < 2;
+                if (verbose && a.Use == Use.Combo) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {a.Name} at {o.OwnSlot}: {line.Flat:0.0} m, off {off:0.0}, up {line.Y:0.0}, {(hit ? "hit" : "miss")}");
+                if (hit) { m.Count(a.Flight > 0 ? a.Name + " hits" : "melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? 120 : a.Use == Use.Explode ? 450 : 200, true); }
+            }
+            if (a.Use == Use.Explode) Kill(null, m);
+        }));
+    }
+
+    private void UseSkill(Member m, UserCommand c)
+    {
+        var slot = c.Trigger is Trigger.Skill1 or Trigger.Skill1Upper ? 0 : 1;
+        var s = slot == 0 ? m.Who.First : m.Who.Second;
+        if (Survivor.Bit(slot, s) != c.Trigger) { Fault("wrong skill bit", m, $"{c.Trigger} for {s.Name}"); return; }
+        if (now < m.SkillAt[slot] - 20) Fault("uses a skill during its cooldown", m, $"{s.Name}, {m.SkillAt[slot] - now} ms early");
+        m.SkillAt[slot] = now + s.Cooldown * 1000L;
+        m.Count(s.Name);
+        if (s.Damage > 0) m.BlowAt = now;
+        if (s.Kind is not (SkillKind.Melee or SkillKind.Charge)) return;
+        foreach (var o in members)
+        {
+            if (o == m || o.Own is not { Alive: true } || now < o.SafeUntil) continue;
+            var line = o.Last - m.Last;
+            if (line.Flat < (s.Kind == SkillKind.Melee ? 2.3f : 5) && MathF.Abs(Angle.Wrap(line.Heading - c.Look)) < 0.9f && MathF.Abs(line.Y) < 2)
+            { m.Count(s.Name + " hits"); Damage(m, o, s.Kind == SkillKind.Melee ? 400 : 200, true); }
+        }
+    }
+
+    private void Run(Member m, int life, int action, long end)
+    {
+        if (m.Life != life || m.Own is not { Alive: true } || m.Action != action) return;
+        var hit = members.FirstOrDefault(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - m.Last).Flat < 1.5f && MathF.Abs(o.Last.Y - m.Last.Y) < 2);
+        if (hit is null && now < end) { timers.Add((now + 50, () => Run(m, life, action, end))); return; }
+        m.BusyUntil = m.ReadyAt = now + Form.RushEnd + 20;
+        if (hit is null) return;
+        m.Count("rush touches");
+        foreach (var o in members) o.Tell(m.OwnSlot, hit.OwnSlot, 0);
+        timers.Add((now + 250, () =>
+        {
+            if (m.Life != life || m.Own is not { Alive: true } || m.Action != action || hit.Own is not { Alive: true } || (hit.Last - m.Last).Flat > 2) return;
+            m.Count("rush hits");
+            Damage(m, hit, 480, true);
+            if (hit.Own is { Alive: true }) return;
+            m.Count("rush kills");
+            m.StillSince = m.BusyUntil = m.ReadyAt = now + Form.RushKill;
+        }));
+    }
+
+    private void Damage(Member from, Member to, int damage, bool heavy)
+    {
+        if (now < to.SafeUntil) return;
+        if (to.Own is { } body && body.Protected(now))
+        {
+            from.Count("hits on protected");
+            foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
+            return;
+        }
+        to.Left -= damage;
+        if (to.Own is { } hurt) hurt.Taken += damage;
+        foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
+        if (to.Left <= 0) { Kill(from, to); return; }
+        if (heavy && to.Form is null) to.Tell((int)to.Left);
+        if (heavy && (to.Form is not null || random.Next(4) == 0)) Throw(to);
+        if (to.ReloadAt >= 0 && heavy && random.Next(2) == 0)
+        {
+            to.ReloadAt = -1;
+            to.TakeBack((to.Sidearm ? to.Who.Sidearm.Magazine : to.Who.Primary.Magazine) - (to.Sidearm ? to.Pistol : to.Rounds));
+        }
+    }
+
+    private void Throw(Member m)
+    {
+        m.Last += new Vec3(random.NextSingle() - 0.5f, 0, random.NextSingle() - 0.5f);
+        (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.KeyUntil) = (0, now, now, now, 0);
+        m.Action++;
+        var heavy = random.Next(4) == 0;
+        if (m.Form is not null) m.StillSince = m.StunnedUntil = Math.Max(m.StunnedUntil, now + (heavy ? 1800 : 550));
+        (m.Doing, m.ReadyAt) = (null, 0);
+        m.Throw(m.Last, heavy);
+    }
+
+    private void Kill(Member? by, Member m)
+    {
+        if (by is not null) by.Kills++;
+        m.Deaths++;
+        if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] dies{(by is null ? "" : $" by {by.OwnSlot}")}");
+        m.Own!.Alive = false;
+        m.SpawnAt = now + 3500;
+        timers.Add((now + 3000, () => m.Own = null));
+    }
+
+    public static int CheckNavigation(NavMap[] maps, TextWriter output)
+    {
+        var bad = 0;
+        foreach (var map in maps)
+        {
+            var random = new Random(1);
+            var problems = new List<string>();
+            var motor = new Motor(text => problems.Add(text));
+            var home = map.Nearest(map.Spawns[0]);
+            var (metres, tight, detour, seconds, trips) = (0f, 0f, 0f, 0f, 0);
+            for (var trip = 0; trip < 1000; trip++)
+            {
+                var from = trip % 2 == 0 ? map.Spawns[random.Next(map.Spawns.Length)] : map.Random(random);
+                if (!map.Connected(map.Nearest(from), home)) continue;
+                Vec3 to;
+                do to = map.Random(random); while (!map.Connected(map.Nearest(to), home));
+                motor.Place(map, from);
+                long now = 1;
+                var plan = 0f;
+                for (; now < plan / 3.7f * 1000 * 1.6f + 3000 && !motor.Arrived; now += 16)
+                {
+                    if (plan == 0) plan = motor.RouteLeft;
+                    motor.Settle(0.016f);
+                    var before = motor.Position;
+                    motor.Walk(motor.Toward(to, now), 3.7f, 15, 0.016f);
+                    var walked = (motor.Position - before).Flat;
+                    metres += walked;
+                    if (map.Free(motor.Cell) <= 4) tight += walked;
+                }
+                if (!motor.Arrived) problems.Add($"trip {trip} from {from} to {to} ended at {motor.Position}");
+                (trips, detour, seconds) = (trips + 1, detour + plan, seconds + now / 1000f);
+            }
+            var reachable = map.Items.Count(i => map.Nearest(i.Position, 0.9f, home) is var c and >= 0 && (map.Center(c) - i.Position).Flat < 0.95f);
+            output.WriteLine($"{(problems.Count == 0 ? "PASS" : "FAIL")} {map.Name}: {trips} trips, {metres:0} m ({metres / Math.Max(detour, 1):0.00} of the plan, {metres / Math.Max(seconds, 1):0.00} m/s), " +
+                $"{tight * 100 / Math.Max(metres, 1):0.0}% closer than 0.5 m to a wall, {motor.Stalls} stalls; {reachable} of {map.Items.Length} item spots in reach" +
+                (map.Spawns.Count(s => !map.Connected(map.Nearest(s), home)) is var lost and > 0 ? $"; {lost} of {map.Spawns.Length} spawn points in other areas" : ""));
+            foreach (var problem in problems.Take(5)) output.WriteLine("   " + problem);
+            bad += problems.Count;
+        }
+        return bad == 0 ? 0 : 1;
+    }
+}
