@@ -43,6 +43,8 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
         Current = Current with { Score = still[0].Score, Contact = still[0].Contact };
         if (best.Same(Current)) { challenger = default; return false; }
         if (alarm && best.Score > Current.Score) return Take(best, now);
+        if (skill.Sharp && best is { Goal: Goal.Fight, Contact.Visible: true } && best.Score > Current.Score && Current is not { Goal: Goal.Fight, Contact.Visible: true })
+            return Take(best, now);
         if (now - since < Commitment || best.Score < Current.Score + Margin) { challenger = default; return false; }
         if (!best.Same(challenger) || challenger.Score == 0) { challenger = best; return false; }
         return Take(best, now);

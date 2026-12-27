@@ -3,7 +3,7 @@ namespace ReVerse.Bots;
 internal sealed class Brain
 {
     private const float CreatureEye = 1.8f;
-    private const int CommandInterval = 16, HerbHealth = 200, AmmoBox = 40, StunTime = 550, HeavyStunTime = 1800;
+    private const int HerbHealth = 200, AmmoBox = 40, StunTime = 550, HeavyStunTime = 1800;
 
     private readonly IWorld world;
     private readonly NavMap[] maps;
@@ -20,12 +20,14 @@ internal sealed class Brain
     private long time, spawnedAt = -1, lastCommand, stunnedUntil;
     private float facing, health, maxHealth = 500;
     private int capsules;
+    private readonly int interval;
     private bool alarm, waiting, mapKnown;
 
     public Brain(IWorld world, NavMap[] maps, int skillLevel, int seed, Action<string> log)
     {
         (this.world, this.maps, this.log) = (world, maps, log);
         var skill = Skill.Level(skillLevel);
+        interval = skill.Step;
         var random = new Random(seed);
         Temper = (Temper)random.Next(4);
         perception = new(world, skill, random);
@@ -52,6 +54,7 @@ internal sealed class Brain
     public Motor Motor => motor;
     public Choice Goal => decision.Current;
     public int Capsules => capsules;
+    public int Rest(long now) => (int)Math.Clamp(lastCommand + interval - now, 1, 8);
     public Hands Hands => hands;
 
     private void Spawn(Actor self)
@@ -141,7 +144,7 @@ internal sealed class Brain
         time = now;
         WatchHerbs();
         if (world.Own is not { } self || world.Ended) { State = "waiting"; return null; }
-        if (lastCommand != 0 && now - lastCommand < CommandInterval) return null;
+        if (lastCommand != 0 && now - lastCommand < interval) return null;
         var seconds = lastCommand == 0 ? 0 : Math.Clamp((now - lastCommand) / 1000f, 0, 0.1f);
         lastCommand = now;
         var first = spawnedAt < 0;
@@ -165,7 +168,7 @@ internal sealed class Brain
                 var share = self.Creature ? creature.Health : Math.Clamp(health / maxHealth, 0, 1);
                 human.Health = share;
                 if (decision.Update(now, motor.Position, new(self.Creature, share,
-                    hands.Dual || human.Pistol ? hands.Full : hands.RifleRounds,
+                    hands.Dual || hands.Stance || human.Pistol ? hands.Full : hands.RifleRounds,
                     hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000), motor, alarm))
                     if (self.Creature) creature.Switch(); else human.Switch();
                 alarm = false;
@@ -186,15 +189,18 @@ internal sealed class Brain
         return self.Creature ? Creature(now, step, first) : Human(now, step, order, first, seconds);
     }
 
+    private Vec3? place;
+
     private UserCommand Human(long now, Vec3 step, Order order, bool first, float seconds)
     {
         var moving = step.Flat > 0.0005f;
         var dodging = hands.Dodging(now);
-        var hold = !dodging && (order.Aiming || hands.Trigger is Trigger.Attack or Trigger.Skill1Upper or Trigger.Skill2Upper);
+        var hold = !dodging && (hands.Busy(now) ? hands.Placing(now) : order.Aiming || hands.Trigger is Trigger.Attack);
         if (hold) facing = aim.Look;
         else if (moving && !dodging)
             facing = Angle.Turn(facing, step.Heading, 12 * seconds);
         var eye = motor.Position + new Vec3(0, Perception.EyeHeight, 0);
+        place = hands.Placing(now) ? place ?? motor.Position + Vec3.Along(facing) * 1.3f + new Vec3(0, 0.9f, 0) : null;
         return new UserCommand
         {
             Time = now - spawnedAt + 4,
@@ -205,13 +211,14 @@ internal sealed class Brain
             Look = aim.Look,
             Hold = hold,
             Eye = eye,
-            Aim = hold ? aim.Point(eye, order.Target, hands.Burst, now) : default,
+            Aim = hands.Placing(now) ? place!.Value : hold ? aim.Point(eye, order.Target, hands.Burst, now) : default,
             Intent = dodging ? hands.DodgeStarts(now) ? Intent.Jog : Intent.Idle
                 : hold ? moving ? Intent.HoldWalk | Intent.Focus : Intent.Hold | Intent.Focus : moving ? Intent.Jog : Intent.Idle,
             Trigger = hands.Trigger,
             TriggerId = hands.TriggerId,
             Skills = hands.Skills,
             WeaponSync = now - spawnedAt < 20 ? 0 : hands.WeaponSync,
+            Shell = hands.Shell,
             Spread = first ? 0 : hands.Spread
         };
     }

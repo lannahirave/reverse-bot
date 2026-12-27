@@ -33,6 +33,7 @@ internal sealed record UserCommand
     public byte TriggerId { get; init; }
     public ushort Skills { get; init; }
     public uint WeaponSync { get; init; }
+    public uint Shell { get; init; }
     public uint Spread { get; init; }
     public ushort CreatureActions { get; init; }
     public float SpeedRate { get; init; } = 1;
@@ -67,7 +68,7 @@ internal sealed record UserCommand
         w.Raw(TriggerId);
         w.Delta(Skills, 2);
         if (Hold) { w.Vector(Aim); w.Vector(Eye); }
-        w.Delta(WeaponSync, 4); w.Delta(0, 4); w.Delta(Spread, 4);
+        w.Delta(WeaponSync, 4); w.Delta(Shell, 4); w.Delta(Spread, 4);
         return w.Finish();
     }
 

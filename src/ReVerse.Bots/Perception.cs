@@ -1,12 +1,14 @@
 namespace ReVerse.Bots;
 
 internal sealed record Skill(int Reaction, float AimError, float TurnSpeed, float Burst, float View, float Hearing, float Guess,
-    float Dodge, float Items, bool Spray, int Scent)
+    float Dodge, float Items, bool Spray, int Scent,
+    int Scan = 100, float Snap = 14, float Swing = 70, bool Sharp = false, int Step = 16)
 {
     private static readonly Skill[] All =
     [
         new(650, 0.085f, 3.0f, 0.5f, 1.0f, 9, 12, 0.1f, 12, false, 6000), new(420, 0.050f, 4.5f, 0.7f, 1.1f, 12, 9, 0.3f, 22, false, 5000),
-        new(280, 0.028f, 6.5f, 0.85f, 1.2f, 15, 7, 0.55f, 35, false, 4000), new(170, 0.018f, 9.0f, 1f, 1.3f, 20, 5, 0.8f, 60, true, 3000)
+        new(280, 0.028f, 6.5f, 0.85f, 1.2f, 15, 7, 0.55f, 35, false, 4000), 
+        new(10, 0.005f, 120f, 1f, 1.5f, 28, 4, 0.9f, 60, true, 2000, Scan: 1, Snap: 100, Swing: 20000, Sharp: true, Step: 8)
     ];
     public static Skill Level(int level) => All[Math.Clamp(level, 0, All.Length - 1)];
 }
@@ -57,7 +59,7 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
             c.Velocity += (c.Visible ? speed - c.Velocity : c.Velocity * -1) * Math.Clamp(seconds * 1000 / (40 + skill.Reaction * 0.4f), 0, 1);
         }
         if (now < nextScan) return false;
-        nextScan = now + 100;
+        nextScan = now + skill.Scan;
 
         foreach (var (slot, c) in contacts.ToArray())
             if (now - c.SeenAt > 8000) contacts.Remove(slot);

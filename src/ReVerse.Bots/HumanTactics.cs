@@ -40,6 +40,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     public Order Run(Choice choice, long now, float seconds)
     {
         if (hands.Dodging(now)) return Dodge(now, choice.Contact, seconds);
+        if (hands.Who.Name == "Lobo" && hands.Busy(now)) return Rush(now, seconds);
         var empty = hands.RifleRounds + hands.Reserve == 0;
         ChooseGun(choice, now);
         if (hands.Draw(empty || pistol, now)) log(empty ? "the rifle is empty: drawing the pistol" : pistol ? "the pistol is better here" : "back to the rifle");
@@ -66,6 +67,13 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
 
     private void ChooseGun(Choice choice, long now)
     {
+        var glock = hands.Who.Name is "Night Howl" or "Tundra" || hands.Who.Name == "Canine" && !skill.Spray;
+        if (glock && !hands.SidearmFails)
+        {
+            var small = !skill.Spray || choice.Contact is not { Creature: true } || hands.Who.Name == "Tundra" && hands.SkillIn(0, now) == 0;
+            if (now - choseAt >= 5000 && small != pistol) (pistol, choseAt) = (small, now);
+            return;
+        }
         if (choice.Goal is Goal.Reload or Goal.Patrol || hands.SidearmFails) pistol = false;
         if (choice.Goal != Goal.Fight || now - choseAt < 5000 || hands.Dual || hands.SidearmFails) return;
         var c = choice.Contact!;
@@ -79,19 +87,35 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         if (wanted is { } gun && gun != pistol && distance > 4) (pistol, choseAt) = (gun, now);
     }
 
+    private Order Rush(long now, float seconds)
+    {
+        State = "charging";
+        if (!hands.Rushing(now)) return default;
+        var ahead = perception.Contacts.Where(c => c.Visible && MathF.Abs(Angle.Wrap((c.Place - motor.Position).Heading - aim.Look)) < 0.8f)
+            .MinBy(c => (c.Place - motor.Position).Flat);
+        if (ahead is not null)
+        {
+            var line = ahead.Place - motor.Position;
+            if (line.Flat < 1.3f) { hands.RushLanded(now); return default; }
+            aim.Turn(line.Heading, 1.5f, seconds);
+        }
+        return new(Vec3.Along(aim.Look) * 3, Hands.RushSpeed, Gain: 12);
+    }
+
     private void Close(Choice choice, long now)
     {
         var slot = hands.Skill(0) is { Damage: > 0 } ? 0 : 1;
-        if (choice.Goal != Goal.Fight || hands.Skill(slot) is not { Damage: > 0 } blow || hands.SkillIn(slot, now) > 300) { prey = null; return; }
+        if (choice.Goal != Goal.Fight || hands.Skill(slot) is not { Kind: SkillKind.Melee } blow || hands.SkillIn(slot, now) > 300) { prey = null; return; }
         var c = choice.Contact!;
         if (prey == c && now < preyUntil && c.Visible) return;
         if (prey is not null) preyAgain = now + 4000;
         prey = null;
         var line = c.Place - motor.Position;
         if (now < preyAgain || !c.Visible || now - c.Since < skill.Reaction || c.Actor.Protected(now + 800) || MathF.Abs(line.Y) > 1.2f) return;
-        var armored = now < toughUntil - 700;
+        var hidden = hands.Cloaked(now + 1500);
+        var armored = now < toughUntil - 700 || hidden;
         if (armored ? line.Flat < 8 : !c.Creature && c.Left > 0 && c.Left <= blow.Damage && line.Flat < 4.5f)
-            (prey, preyUntil) = (c, armored ? toughUntil : now + 2000);
+            (prey, preyUntil) = (c, hidden ? now + 4000 : armored ? toughUntil : now + 2000);
     }
 
     private bool DodgeIn(Choice choice, long now, float seconds)
@@ -115,10 +139,11 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     {
         for (var slot = 0; slot < 2; slot++)
         {
-            if (hands.Skill(slot) is not { } s || !hands.SkillReady(slot, now)) continue;
+            if (!hands.SkillReady(slot, now)) continue;
+            var s = hands.Skill(slot);
             var foe = choice.Contact is { Visible: true } target ? target
                 : perception.Contacts.Where(c => c.Visible).MinBy(c => (c.Place - motor.Position).Flat);
-            if (foe is not null && foe.Actor.Protected(now) && s.Kind is not (SkillKind.Armor or SkillKind.Heal)) continue;
+            if (foe is not null && foe.Actor.Protected(now) && s.Kind is SkillKind.Melee or SkillKind.Charge or SkillKind.Trap or SkillKind.Flash or SkillKind.Dart or SkillKind.Dual or SkillKind.Stance or SkillKind.Hook) continue;
             var line = foe is null ? default : foe.Place - motor.Position;
             var d = foe is null ? 99 : line.Flat;
             var ahead = foe is null ? 9 : MathF.Abs(Angle.Wrap(line.Heading - aim.Look));
@@ -127,16 +152,22 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             var use = s.Kind switch
             {
                 SkillKind.Melee => seen && d < 2.2f && ahead < 0.6f,
-                SkillKind.Charge => seen && d is > 1.5f and < 5 && ahead < 0.35f,
+                SkillKind.Charge => seen && d is > 1.5f and < 9 && ahead < 0.3f && MathF.Abs(line.Y) < 1.2f && motor.Room(aim.Look, d) > d - 0.8f,
                 SkillKind.Armor => seen && (foe!.Creature && d < 6 || hurt || d < 7 && choice.Goal == Goal.Fight && hands.SkillIn(1 - slot, now) == 0),
                 SkillKind.Heal => Health < (now - trappedAt < 3000 ? 0.75f : 0.55f),
                 SkillKind.Mine => seen && (foe!.Creature && d < 8 || choice.Goal == Goal.Escape && d < 10),
                 SkillKind.Trap => seen && d < 6 && ahead < 0.8f,
-                SkillKind.Deploy => seen && choice.Goal == Goal.Fight && d < 15,
-                SkillKind.Sense => foe is null ? choice.Goal is Goal.Hunt or Goal.Patrol : seen && d is > 7 and < 20,
-                SkillKind.Decoy => (foe is null || d > 8) && perception.EmptySpot(motor.Map, motor.Position, 2.5f) is { } empty && !decoys.Any(p => (p - empty).Flat < 3),
+                SkillKind.Flash => seen && d is > 2.5f and < 11 && ahead < 0.5f,
+                SkillKind.Deploy => seen && choice.Goal == Goal.Fight && d < (s.Keep > 5 ? 15 : 10),
+                SkillKind.Drone => choice.Goal is Goal.Fight or Goal.Hunt && (foe is null || d < 20),
+                SkillKind.Sense => foe is null ? choice.Goal is Goal.Hunt or Goal.Patrol : seen && d is > 5 and < 25,
+                SkillKind.Decoy => (foe is null || d > 4) && !decoys.Any(p => (p - motor.Position).Flat < 4)
+                    && (perception.EmptySpot(motor.Map, motor.Position, 2.5f) is not null || Waited(slot) > 4000),
+                SkillKind.Cloak => seen && choice.Goal == Goal.Fight && d is > 3 and < 14 && (hands.SkillIn(1 - slot, now) == 0 || Health < 0.4f),
+                SkillKind.Stance => seen && choice.Goal == Goal.Fight && d < 18 && (hands.RifleRounds < 8 || foe!.Creature && d < 10),
+                SkillKind.Hook => seen && choice.Goal == Goal.Fight && d is > 4 and < 20 && ahead < 0.12f,
                 SkillKind.Dual => seen && choice.Goal == Goal.Fight && d < 20 && (d > 4 || hands.RifleRounds < 2),
-                SkillKind.Dart => seen && d is > 2 and < 20 && ahead < 0.15f,
+                SkillKind.Dart => seen && choice.Goal == Goal.Fight && d is > 2 and < 16 && ahead < 0.3f,
                 _ => false
             };
             if (!use || !planned && random.NextSingle() >= seconds * 1000 / skill.Reaction) continue;
@@ -145,14 +176,17 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             if (s.Kind == SkillKind.Melee) comboUntil = 0;
             if (s.Kind == SkillKind.Armor) toughUntil = now + 4500;
             if (s.Kind == SkillKind.Trap) trappedAt = now;
+            if (s.Kind == SkillKind.Cloak) preyAgain = 0;
             if (s.Keep > 0) (anchor, leash, anchorUntil) = (motor.Position, s.Keep, now + s.Lasts * 1000L);
-            if (s.Kind == SkillKind.Decoy && perception.EmptySpot(motor.Map, motor.Position, 2.5f) is { } near)
+            if (s.Kind == SkillKind.Decoy)
             {
-                decoys.Add(near);
+                decoys.Add(motor.Position);
                 if (decoys.Count > 3) decoys.RemoveAt(0);
             }
             return;
         }
+
+        long Waited(int slot) => now - hands.SkillSince(slot);
     }
 
     private Order Dodge(long now, Contact? target, float seconds)
@@ -170,7 +204,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         aim.Turn((Aim.Expected(c) - motor.Position).Heading, skill.TurnSpeed, seconds);
 
         var rushed = c.Creature && c.Visible && distance < 3 && now - c.Since > skill.Reaction;
-        if ((hurt || rushed) && hands.CanDodge(now) && random.NextSingle() < (hurt ? skill.Dodge : skill.Dodge * seconds * 5) && TryDodge(now, c))
+        if ((hurt && !hands.Stance || rushed) && hands.CanDodge(now) && random.NextSingle() < (hurt ? skill.Dodge : skill.Dodge * seconds * 5) && TryDodge(now, c))
             return Dodge(now, c, seconds);
 
         if (hands.Rounds == 0 || shielded && hands.Rounds < hands.Full * 0.7f && c.Actor.ProtectedUntil - now > 1500) hands.Reload(now);
@@ -178,16 +212,17 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         var close = c.Creature ? hands.CanDodge(now) ? 1.2f : 3.5f : Math.Min(2.5f, hands.Gun.Ideal * 0.4f);
         if (prey == c && !shielded) return new(distance > 1.4f ? motor.Toward(c.Place, now) : default, JogSpeed, false, c);
         if (distance < close || !ready && !(shielded && !c.Creature && !hands.Reloading(now))) return Away(c, now, seconds, ready);
-        if (c.Visible && distance > hands.Gun.Far + (skill.Spray && hands.Gun.Automatic ? 6 : 0)) { spot = null; return Follow(c, now); }
+        if (c.Visible && distance > hands.Gun.Far + (hands.Spray && hands.Gun.Automatic ? 6 : 0)) { spot = null; return Follow(c, now); }
 
         if (spot is null || now >= nextSpot || Arrived(spot.Value)) Stand(c, now);
         if (spot is null && !c.Visible) return Follow(c, now);
         var wish = spot is { } place ? motor.Toward(place, now) : default;
-        if (running && spot is not null && wish.Flat > 0.01f) return new(wish, JogSpeed, false, c);
+        var shot = skill.Sharp && c.Visible && ready && hands.Rounds > 0 && !hands.Busy(now);
+        if (running && !shot && spot is not null && wish.Flat > 0.01f) return new(wish, JogSpeed, false, c);
         var canShoot = c.Visible && !shielded && now - c.Since > skill.Reaction;
         var off = MathF.Abs(Angle.Wrap((Aim.Expected(c) - motor.Position).Heading - aim.Look));
         var allowed = Math.Clamp(0.45f / Math.Max(distance, 1), 0.025f, 0.2f) * (hands.Trigger == Trigger.Attack ? 1.8f : 1);
-        if (canShoot && off < allowed && hands.Shoot(now) && !skill.Spray && random.Next(6) == 0) hands.Pause(now + random.Next(500, 1100));
+        if (canShoot && off < allowed && hands.Shoot(now) && !hands.Spray && !hands.Dart && !skill.Sharp && random.Next(6) == 0) hands.Pause(now + random.Next(500, 1100));
         return new(wish, AimSpeed, true, c);
     }
 
@@ -212,7 +247,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     {
         running = false;
         nextSpot = now + random.Next(900, 2200);
-        var ideal = c.Creature ? Math.Clamp(hands.Gun.Ideal + 1, 7, 14) : hands.Gun.Ideal + (skill.Spray && hands.Gun.Automatic ? 2 : 0);
+        var ideal = c.Creature ? Math.Clamp(hands.Gun.Ideal + 1, 7, 14) : hands.Gun.Ideal + (hands.Spray && hands.Gun.Automatic ? 2 : 0);
         if (temper == Temper.Aggressive) ideal -= 3;
         if (temper == Temper.Careful) ideal += hands.Gun.Ideal < 6 ? 1 : 3;
         ideal = Math.Max(ideal, 3.5f);
@@ -356,6 +391,12 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
 
     private void Watch(Vec3 along, long now, float seconds)
     {
+        if (skill.Sharp && perception.Contacts.Where(c => !c.Visible && now - Math.Max(c.SeenAt, c.HurtAt) < 1500 && (c.Place - motor.Position).Flat < 45
+            && Perception.CanSee(motor.Map, motor.Position, c.Place)).MinBy(c => (c.Place - motor.Position).Flat) is { } noise)
+        {
+            aim.Turn((noise.Place - motor.Position).Heading, skill.TurnSpeed, seconds);
+            return;
+        }
         if (along.Flat < 0.05f) return;
         if (now >= nextGlance)
         {

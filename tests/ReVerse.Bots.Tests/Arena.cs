@@ -36,12 +36,19 @@ internal sealed class Arena
         public Vec3 Before;
         public float Faced, RollSum, RollShort = 99, RollMost;
         public int Rolls;
+        public int Level;
+        public long SawAt = -1, BlankAt;
+        public readonly List<int> First = [];
         public bool Dual, Changed;
         public int Pair;
         public long DualAt, PairLoadAt = -1, BlowAt = -10000, RollAt = -10000;
         public Vec3 RollFrom;
         public float RollBody, RollLength;
         public readonly long[] SkillAt = new long[2];
+        public ushort Skills;
+        public uint Shell;
+        public long StanceAt = -1, DartAt, RunUntil;
+        public int Darts, DartHits;
         public Trigger Trigger;
         public UserCommand? Command;
         public Goal Goal;
@@ -81,21 +88,20 @@ internal sealed class Arena
     private readonly Dictionary<string, (int Count, string Example)> faults = [];
     private readonly TextWriter output;
     private readonly bool verbose;
-    private readonly int skill;
     private long now;
 
     private readonly Survivor[] characters;
 
-    public Arena(NavMap map, int skill, int bots, int seed, bool verbose, Survivor[]? characters, TextWriter output)
+    public Arena(NavMap map, int skill, int bots, int seed, bool verbose, Survivor[]? characters, TextWriter output, int versus = -1)
     {
-        (this.map, this.verbose, this.skill, this.output, random) = (map, verbose, skill, output, new Random(seed));
+        (this.map, this.verbose, this.output, random) = (map, verbose, output, new Random(seed));
         this.characters = characters ?? [Survivor.Jill];
         members = new Member[bots];
         for (var i = 0; i < bots; i++)
         {
             var slot = i;
-            var member = members[i] = new Member(this, i) { Brain = null!, Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3 };
-            member.Brain = new Brain(member, [map], skill, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); });
+            var member = members[i] = new Member(this, i) { Brain = null!, Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3, Level = versus >= 0 && i % 2 == 1 ? versus : skill };
+            member.Brain = new Brain(member, [map], member.Level, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); });
         }
         for (var i = 0; i < map.Items.Length; i++) if (random.Next(5) < 2) items[i] = Content(i);
     }
@@ -141,6 +147,11 @@ internal sealed class Arena
             var total = Math.Max(1, m.States.Values.Sum());
             output.WriteLine("      " + string.Join(", ", m.States.Where(s => s.Value * 100 / total > 0).OrderByDescending(s => s.Value).Select(s => $"{s.Key} {s.Value * 100 / total}%")));
         }
+        if (members.Select(m => m.Level).Distinct().Count() > 1)
+            foreach (var level in members.GroupBy(m => m.Level))
+                output.WriteLine($"  level {level.Key}: {level.Sum(m => m.Kills)} kills, {level.Sum(m => m.Deaths)} deaths");
+        if (members.SelectMany(m => m.First).Order().ToArray() is { Length: > 0 } first)
+            output.WriteLine($"  first shot: {first[first.Length / 2]} ms after an enemy came into the open (half of {first.Length}), the fastest tenth {first[first.Length / 10]} ms");
         if (members.Sum(m => m.Rolls) is var rolls and > 0) output.WriteLine($"  dodges: {rolls} measured, {members.Sum(m => m.RollSum) / rolls:0.00} m on average, {members.Min(m => m.RollShort):0.00} to {members.Max(m => m.RollMost):0.00}");
         foreach (var (what, (count, example)) in faults) output.WriteLine($"  FAULT {what}: {count} times, first: {example}");
         var stalls = members.Sum(m => m.Brain.Motor.Stalls);
@@ -171,6 +182,7 @@ internal sealed class Arena
         (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0);
         (m.Doing, m.StunnedUntil, m.ReadyAt) = (null, 0, 0);
         (m.Dual, m.Changed, m.DualAt, m.PairLoadAt) = (false, true, -100000, -1);
+        (m.Skills, m.Shell, m.StanceAt, m.Darts, m.DartHits, m.RunUntil) = (0, 0, -1, 0, 0, 0);
         if (!creature) m.Capsules = 0;
         (m.BornAt, m.WalkSince, m.StillSince, m.SentAt, m.Last, m.Still) = (now, now, now, now, place, place);
         m.Spawn(new Actor { Slot = m.OwnSlot, Generation = m.Life, Position = place, MovedAt = now, SpawnedAt = now,
@@ -242,6 +254,8 @@ internal sealed class Arena
         var (pistolWord, rifleWord) = (0x100u | (uint)m.Who.Sidearm.Index, 0x200u | (uint)m.Who.Primary.Index);
         Dual(m, c);
         if (m.Dual) (pistolWord, rifleWord) = (0x20d, 0x20d);
+        States(m, c);
+        Watch(m, c);
         if (c.WeaponSync != 0 && (c.WeaponSync & 0xffff) is var word && word != pistolWord && word != rifleWord)
             Fault("a weapon the character does not carry", m, $"{word:x4} for {m.Who.Name}, the bot thinks {m.Brain.Hands.Who.Name}");
         if (!m.Dual && c.WeaponSync != 0 && (c.WeaponSync & 0xffff) == pistolWord != m.Sidearm)
@@ -255,7 +269,7 @@ internal sealed class Arena
             var load = Math.Min(m.Who.Primary.Magazine - m.Rounds, m.Carried);
             (m.Rounds, m.Carried, m.ReloadAt) = (m.Rounds + load, m.Carried - load, -1);
         }
-        if (m.ReloadAt < 0 && !m.Dual && c.Trigger != Trigger.Reload && random.Next(400) == 0) m.Correct();
+        if (m.ReloadAt < 0 && !m.Dual && m.Darts == 0 && c.Trigger != Trigger.Reload && random.Next(400) == 0) m.Correct();
         var held = (int)(c.WeaponSync >> 24);
         if (c.WeaponSync != 0 && held > (m.Dual ? Hands.DualRounds : m.Sidearm ? m.Who.Sidearm.Magazine : m.Who.Primary.Magazine)) Fault("impossible magazine", m, $"{c.WeaponSync:x8}");
         if (c.Trigger == Trigger.Attack && !c.Hold) Fault("fires without aiming", m, "");
@@ -263,8 +277,8 @@ internal sealed class Arena
         {
             if (c.Trigger == Trigger.Attack)
             {
-                if (m.Trigger == Trigger.Attack && !(Skill.Level(skill).Spray && (m.Dual || !m.Sidearm))) Fault("automatic fire", m, $"skill {skill}");
-                if (now - m.AttackAt < (m.Dual ? 145 : 80)) Fault("fires too fast", m, $"{now - m.AttackAt} ms");
+                if (m.Trigger == Trigger.Attack && !((Skill.Level(m.Level).Spray || m.Who.Name == "Lobo") && (m.Dual || !m.Sidearm))) Fault("automatic fire", m, $"skill {m.Level}");
+                if (now - m.AttackAt < (m.Dual ? 145 : m.StanceAt >= 0 ? 60 : 80)) Fault("fires too fast", m, $"{now - m.AttackAt} ms");
                 m.AttackAt = now;
             }
             m.Trigger = c.Trigger;
@@ -272,7 +286,7 @@ internal sealed class Arena
             if (c.Trigger == Trigger.ChangeWeapon) m.Changed = true;
             if (c.Trigger == Trigger.Reload && now - m.DrawnAt < 1000) Fault("reloads while drawing", m, "");
             if (c.Trigger == Trigger.Reload && m.Dual) { m.PairLoadAt = now + 1350; m.Count("pair reloads"); }
-            else if (c.Trigger == Trigger.Reload) { m.ReloadAt = now + 2400; m.Count("reloads"); }
+            else if (c.Trigger == Trigger.Reload) { m.ReloadAt = now + (m.Sidearm ? m.Who.Sidearm : m.Who.Primary).Load - 100; m.Count("reloads"); }
             if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {c.Trigger} real {m.Rounds}+{m.Carried} word {c.WeaponSync >> 24} thinks {m.Brain.Hands.Rounds}+{m.Brain.Hands.Reserve}");
             if (c.Trigger == Trigger.Dodge)
             {
@@ -333,19 +347,85 @@ internal sealed class Arena
             m.Pair--;
             m.Count("pair shots");
         }
+        else if (m.StanceAt >= 0) m.Count("rounds of the stance");
+        else if (m.Darts > 0)
+        {
+            if (m.Darts is not (2 or 4)) { Fault("fires a dart that is not loaded", m, $"step {m.Darts}"); return; }
+            m.Count("darts");
+        }
         else if (now - m.DrawnAt < 1000 && now - m.DualAt > 1000) { Fault("fires while drawing", m, ""); return; }
         else if ((m.Sidearm ? m.Pistol : m.Rounds) <= 0 || m.ReloadAt >= 0) { m.Empty++; if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] empty shot, real {m.Rounds}+{m.Carried}, thinks {m.Brain.Hands.Rounds}+{m.Brain.Hands.Reserve}, reload {m.ReloadAt - now}"); Fault("fires an empty weapon", m, $"real {m.Rounds}+{m.Carried} pistol {m.Pistol}, reload {(m.ReloadAt < 0 ? 0 : m.ReloadAt - now)}"); return; }
         else if ((int)(c.WeaponSync >> 24) > (m.Sidearm ? m.Pistol : m.Rounds)) Fault("claims more rounds than it has", m, $"{c.WeaponSync >> 24}, real {m.Rounds}");
-        if (m.Dual) { }
+        if (m.Dual || m.StanceAt >= 0 || m.Darts > 0) { }
         else if (m.Sidearm) { m.Pistol--; m.Count("pistol shots"); } else m.Rounds--;
         if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
         var ray = (c.Aim - c.Eye) * (1 / Math.Max(0.01f, (c.Aim - c.Eye).Length));
-        if (Target(m, c.Eye, ray, 60) is { } victim) { m.Hits++; Damage(m, victim, m.Dual || m.Sidearm ? 45 : 24, false); }
+        if (Target(m, c.Eye, ray, 60) is { } victim)
+        {
+            m.Hits++;
+            if (m.Darts > 0 && ++m.DartHits == 2) m.Count("both darts hit");
+            Damage(m, victim, m.Darts > 0 ? m.DartHits == 2 ? 800 : 0 : m.Dual || m.Sidearm ? 45 : 24, false);
+        }
+    }
+
+    private void Watch(Member m, UserCommand c)
+    {
+        var open = members.Any(o => o != m && o.Own is { Alive: true } own && !own.Protected(now) && (o.Last - m.Last).Flat < 20 && Perception.CanSee(map, m.Last, o.Last));
+        if (!open) { (m.BlankAt, m.SawAt) = (now, -1); return; }
+        if (m.SawAt == -1) m.SawAt = now - m.BlankAt < 50 && m.ReloadAt < 0 && now - m.DrawnAt > 1000 && m.Rounds > 0 ? now : -2;
+        if (m.SawAt < 0) return;
+        if (now - m.SawAt > 3000 || m.ReloadAt >= 0) m.SawAt = -2;
+        else if (c.Trigger == Trigger.Attack) { m.First.Add((int)(now - m.SawAt)); m.SawAt = -2; }
+    }
+
+    private void States(Member m, UserCommand c)
+    {
+        var fresh = c.TriggerId != m.TriggerId;
+        if (c.Shell != m.Shell && (c.Shell & 0xffff) != (m.Shell & 0xffff) + 1) Fault("shell numbers out of order", m, $"{m.Shell:x} -> {c.Shell:x}");
+        for (var slot = 0; slot < 2; slot++)
+        {
+            var s = slot == 0 ? m.Who.First : m.Who.Second;
+            var (was, bits) = (m.Skills >> slot * 4 & 15, c.Skills >> slot * 4 & 15);
+            if (s.Kind == SkillKind.Dual) continue;
+            var pressed = fresh && Survivor.Bit(slot, s) is var bit and not Trigger.None && c.Trigger == bit;
+            if (pressed && bits != 1) Fault("a skill without its state", m, $"{s.Name}: {bits}");
+            if (pressed && (c.Shell != m.Shell) != (s.Shell > 0) || pressed && s.Shell > 0 && c.Shell >> 16 != s.Shell) Fault("puts down the wrong thing", m, $"{s.Name}: {c.Shell:x}");
+            if (s.Kind == SkillKind.Dart) Darts(m, c, was, bits);
+            if (s.Kind is SkillKind.Cloak or SkillKind.Stance && (bits & 1) != (was & 1))
+            {
+                if ((bits & 1) == 0) { m.SkillAt[slot] = now + s.Cooldown * 1000L; if (s.Kind == SkillKind.Stance) m.StanceAt = -1; continue; }
+                if (now < m.SkillAt[slot] - 20) Fault("uses a skill during its cooldown", m, $"{s.Name}, {m.SkillAt[slot] - now} ms early");
+                m.Count(s.Name);
+                if (s.Kind == SkillKind.Stance) (m.StanceAt, m.ReloadAt) = (now, -1);
+            }
+            if (s.Kind == SkillKind.Stance)
+            {
+                if ((c.WeaponSync >> 16 & 0xff) != (uint)(bits & 1)) Fault("stance: state and gun do not match", m, $"{c.Skills:x} {c.WeaponSync:x8}");
+                if (m.StanceAt >= 0 && now - m.StanceAt > 15060) Fault("stance: too long", m, "");
+            }
+        }
+        if (now < m.RunUntil && m.Who.Name == "Lobo")
+            foreach (var o in members)
+                if (o != m && o.Own is { Alive: true } && now >= o.SafeUntil && o.Last - m.Last is var line && line.Flat < 1.4f && MathF.Abs(line.Y) < 2)
+                { m.RunUntil = 0; m.Count("Charge hits"); Damage(m, o, 200, true); break; }
+        (m.Skills, m.Shell) = (c.Skills, c.Shell);
+    }
+
+    private void Darts(Member m, UserCommand c, int was, int bits)
+    {
+        if (was == bits && !(m.Darts == 2 && c.WeaponSync >> 24 == 0)) return;
+        var step = bits switch { 1 => 1, 3 => c.WeaponSync >> 24 == 1 ? 2 : 3, 0xb => 4, 9 => 5, _ => 0 };
+        if (step != 0 && step != m.Darts + 1 && !(step == 5 && m.Darts > 0)) Fault("darts out of order", m, $"{m.Darts} -> {step}");
+        if (step is 2 && now - m.DartAt < 1300 || step is 4 && now - m.DartAt < 700) Fault("loads a dart too fast", m, $"{now - m.DartAt} ms");
+        if (step is 1 or 2 or 3 or 4 && (c.WeaponSync & 0xffff) != (0x100u | (uint)m.Who.Sidearm.Index)) Fault("darts without the pistol", m, $"{c.WeaponSync:x8}");
+        if (step == 1) m.DartHits = 0;
+        if (step == 0) m.SkillAt[0] = now + m.Who.First.Cooldown * 1000L;
+        (m.Darts, m.DartAt) = (step, now);
     }
 
     private void Dual(Member m, UserCommand c)
     {
-        var (bit, word) = ((c.Skills & 0x10) != 0, (c.WeaponSync & 0xffff) == 0x20d);
+        var (bit, word) = (m.Who.Second.Kind == SkillKind.Dual && (c.Skills & 0x10) != 0, (c.WeaponSync & 0xffff) == 0x20d);
         if (bit != word) Fault("dual wield: skill bit and weapon word do not match", m, $"{c.Skills:x} {c.WeaponSync:x8}");
         if (!m.Changed && now - Math.Max(m.DualAt, m.DrawnAt) > 60 && c.Trigger is Trigger.None) { m.Changed = true; Fault("dual wield: no ChangeWeapon after it", m, ""); }
         if (m.Dual && m.PairLoadAt >= 0 && now >= m.PairLoadAt) (m.Pair, m.PairLoadAt) = (Hands.DualRounds, -1);
@@ -444,13 +524,14 @@ internal sealed class Arena
         m.SkillAt[slot] = now + s.Cooldown * 1000L;
         m.Count(s.Name);
         if (s.Damage > 0) m.BlowAt = now;
-        if (s.Kind is not (SkillKind.Melee or SkillKind.Charge)) return;
+        if (s.Kind == SkillKind.Charge) m.RunUntil = now + 2000;
+        if (s.Kind != SkillKind.Melee) return;
         foreach (var o in members)
         {
             if (o == m || o.Own is not { Alive: true } || now < o.SafeUntil) continue;
             var line = o.Last - m.Last;
-            if (line.Flat < (s.Kind == SkillKind.Melee ? 2.3f : 5) && MathF.Abs(Angle.Wrap(line.Heading - c.Look)) < 0.9f && MathF.Abs(line.Y) < 2)
-            { m.Count(s.Name + " hits"); Damage(m, o, s.Kind == SkillKind.Melee ? 400 : 200, true); }
+            if (line.Flat < 2.3f && MathF.Abs(Angle.Wrap(line.Heading - c.Look)) < 0.9f && MathF.Abs(line.Y) < 2)
+            { m.Count(s.Name + " hits"); Damage(m, o, 400, true); }
         }
     }
 
@@ -488,8 +569,9 @@ internal sealed class Arena
         foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
         if (to.Left <= 0) { Kill(from, to); return; }
         if (heavy && to.Form is null) to.Tell((int)to.Left);
-        if (heavy && (to.Form is not null || random.Next(4) == 0)) Throw(to);
-        if (to.ReloadAt >= 0 && heavy && random.Next(2) == 0)
+        var thrown = heavy && (to.Form is not null || random.Next(4) == 0);
+        if (thrown) Throw(to);
+        if (to.ReloadAt >= 0 && heavy && (random.Next(2) == 0 || thrown))
         {
             to.ReloadAt = -1;
             to.TakeBack((to.Sidearm ? to.Who.Sidearm.Magazine : to.Who.Primary.Magazine) - (to.Sidearm ? to.Pistol : to.Rounds));

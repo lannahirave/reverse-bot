@@ -4,9 +4,8 @@ Bots for the ReVerse relay and server. They join a passcode lobby or a public ma
 creatures, and stay for the host's next match. They need no copy of the game and no Steam account.
 
 - Up to 20 bots, four skill levels: easy, normal, hard, expert.
-- Tested characters: Leon, Claire, Jill, Chris, Ada. HUNK, Umber Eyes, Canine, Lobo, Night Howl and Tundra can be
-  chosen too, but are untested: the game may refuse them.
-- They use the abilities of their character, pick up items and turn into creatures.
+- Every survivor: Leon, Claire, HUNK, Jill, Chris, Ada, Umber Eyes, Canine, Lobo, Night Howl and Tundra.
+- They use both abilities of their character, pick up items and turn into creatures.
 - Maps: R.P.D., Baker House, Village, and the Village Square mod. On any other map they shoot but do not walk.
 
 ## Play with bots

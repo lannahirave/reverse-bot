@@ -36,7 +36,7 @@ internal static class Program
         {
             jobs.Add(output => Arena.CheckNavigation([map], output));
             foreach (var skill in Enumerable.Range(0, BotCatalog.Skills.Count))
-                jobs.Add(output => new Arena(map, skill, 4, skill + 1, false, Survivor.Default, output).Run(seconds));
+                jobs.Add(output => new Arena(map, skill, 4, skill + 1, false, Survivor.All, output).Run(seconds));
         }
         foreach (var survivor in Survivor.All)
             jobs.Add(output => { output.WriteLine(survivor.Name); return new Arena(maps.First(m => m.Name == "rpd"), 3, 4, 1, false, [survivor], output).Run(seconds); });

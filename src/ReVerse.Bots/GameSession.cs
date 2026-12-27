@@ -123,7 +123,7 @@ internal sealed class GameSession : IWorld
         heldConfirmations.Clear();
     }
 
-    private object?[] Character => Who.Choice;
+    private object?[] Character => Who.Selection;
 
     private void WaitInLobby()
     {
