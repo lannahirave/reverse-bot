@@ -1,6 +1,6 @@
 namespace ReVerse.Bots;
 
-internal readonly record struct Order(Vec3 Wish, float Speed, bool Aiming = false, Contact? Target = null, float Gain = 15);
+internal readonly record struct Order(Vec3 Wish, float Speed, bool Aiming = false, Contact? Target = null, float Gain = 15, Vec3? Point = null);
 
 internal sealed class HumanTactics(Perception perception, Motor motor, Hands hands, Aim aim, Skill skill, Temper temper,
     Random random, Action<string> log)
@@ -21,16 +21,29 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     private float leash;
     private long anchorUntil;
     private bool pistol;
-    private readonly List<Vec3> decoys = [];
+    private readonly List<int> decoys = [];
+    private int decoySpot = -1;
+    private long decoyUntil, decoyAgain, decoyAt = -1;
+    private Mine? mine;
+    private long mineAt;
+    private readonly Dictionary<Mine, (int Shots, float Seconds)> tried = [];
+    private readonly HashSet<Mine> mineless = [];
 
     public string State { get; private set; } = "";
     public float Health { get; set; } = 1;
+
+    public IReadOnlyList<int> Decoys => decoys;
+    public Vec3? DecoyPlace => decoySpot >= 0 ? motor.Map?.Items[decoySpot].Position : null;
 
     public void Reset()
     {
         (spot, running, nextSpot, arrivedAt, patrolling, hurt) = (null, false, 0, -1, false, false);
         (prey, preyUntil, preyAgain, toughUntil, comboUntil, trappedAt, choseAt, anchorUntil, pistol) = (null, 0, 0, 0, 0, -100000, -100000, 0, false);
         decoys.Clear();
+        (decoySpot, decoyUntil, decoyAgain, decoyAt) = (-1, 0, 0, -1);
+        (mine, mineAt) = (null, 0);
+        tried.Clear();
+        mineless.Clear();
     }
 
     public void Switch() { (spot, nextSpot, arrivedAt, patrolling) = (null, 0, -1, false); motor.Stop(); }
@@ -50,7 +63,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         Close(choice, now);
         if (DodgeIn(choice, now, seconds)) return Dodge(now, choice.Contact, seconds);
         Skills(choice, now, seconds);
-        var order = choice.Goal switch
+        var order = Clear(choice, now, seconds) ?? Plant(choice, now, seconds) ?? choice.Goal switch
         {
             Goal.Fight => Fight(choice.Contact!, now, seconds),
             Goal.Hunt => Hunt(choice.Contact!, now, seconds),
@@ -60,7 +73,98 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             _ => Patrol(now, seconds)
         };
         hurt = false;
-        return order;
+        return order.Speed > hands.Pace(now) ? order with { Speed = hands.Pace(now) } : order;
+    }
+
+    private static readonly (float Side, float Ahead)[] Around = [(0, 0), (0.15f, 0), (-0.15f, 0), (0, 0.3f), (0, -0.3f), (0.3f, 0), (-0.3f, 0), (0.15f, 0.3f), (-0.15f, 0.3f), (0.15f, -0.3f), (-0.15f, -0.3f), (0, 0)];
+    private Order? Clear(Choice choice, long now, float seconds)
+    {
+        if (choice.Goal is Goal.Fight or Goal.Escape || perception.Contacts.Any(c => c.Visible) || hands.Rounds == 0 || hands.Reloading(now) || hands.Busy(now)
+            || hands.Dart || hands.Cloaked(now) || !hands.Sidearm && !hands.Stance && hands.RifleRounds + hands.Reserve <= hands.Full / 2) { mine = null; return null; }
+        if (mine is not null && !perception.Lies(motor.Map, motor.Position, mine)) mine = null;
+        if (mine is null)
+        {
+            if (perception.Mine(motor.Map, motor.Position, aim.Look, mineless) is not { } found) return null;
+            (mine, mineAt) = (found, now);
+        }
+        if (now - mineAt < skill.Reaction) return null;
+        var (shots, time) = tried.GetValueOrDefault(mine);
+        var line = mine.Place - motor.Position;
+        var far = line.Flat >= Mine.Blast + 0.5f;
+        var away = Angle.Wrap(line.Heading + MathF.PI);
+        if (shots >= Around.Length || time > 3 || !far && motor.Room(away, 2) < 1)
+        {
+            log(shots > 0 ? $"the landmine at {mine.Place} does not go off" : $"no way to shoot the landmine at {mine.Place}");
+            mineless.Add(mine);
+            mine = null;
+            return null;
+        }
+        State = "shooting a landmine";
+        var ahead = Vec3.Along(line.Heading);
+        var (side, further) = Around[shots];
+        var point = mine.Place + new Vec3(ahead.Z, 0, -ahead.X) * side + ahead * further;
+        var heading = (point - motor.Position).Heading;
+        aim.Turn(heading, skill.TurnSpeed, seconds);
+        var shot = far && MathF.Abs(Angle.Wrap(heading - aim.Look)) * line.Flat < 0.1f && hands.Shoot(now);
+        tried[mine] = (shot ? shots + 1 : shots, time + seconds);
+        if (shot && shots == 0) log($"shooting the landmine at {mine.Place} from {line.Flat:0.0} m");
+        return new(far ? default : Vec3.Along(away) * 3, AimSpeed, true, null, Point: point);
+    }
+
+    private const float DecoyReach = 1.2f;
+    private const int DecoysMost = 3;
+    private Order? Plant(Choice choice, long now, float seconds)
+    {
+        var slot = hands.Skill(0).Kind == SkillKind.Decoy ? 0 : 1;
+        if (hands.Skill(slot).Kind != SkillKind.Decoy || motor.Map is not { } map) return null;
+        if (hands.Placing(now) && decoySpot >= 0)
+        {
+            State = "putting down a fake virus";
+            aim.Turn((map.Items[decoySpot].Position - motor.Position).Heading, skill.TurnSpeed, seconds);
+            return new(default, AimSpeed);
+        }
+        if (decoyAt >= 0 && now - decoyAt > 2500)
+        {
+            if (!perception.Fake(decoySpot))
+            {
+                log($"no fake virus at {map.Items[decoySpot].Position}");
+                motor.GiveUp(map.Items[decoySpot].Position, now + 30000);
+            }
+            (decoySpot, decoyAt) = (-1, -1);
+        }
+        if (decoyAt >= 0) return null;
+        decoys.RemoveAll(i => !perception.Fake(i));
+        if (choice.Goal is Goal.Fight or Goal.Escape or Goal.Heal || now < decoyAgain || decoys.Count >= DecoysMost || !hands.SkillReady(slot, now)
+            || perception.Contacts.Any(c => c.Visible)) { decoySpot = -1; return null; }
+        if (decoySpot < 0 || perception.Fake(decoySpot) || decoySpot == choice.Spot)
+        {
+            decoySpot = perception.FreeSpot(map, motor.Position, choice.Goal is Goal.Patrol or Goal.Reload ? 7 : 3.5f, i => i == choice.Spot || motor.GaveUp(map.Items[i].Position, now));
+            if (decoySpot < 0) { decoyAgain = now + 500; return null; }
+            decoyUntil = now + 6000;
+            (arrivedAt, patrolling) = (-1, false);
+            motor.Stop();
+        }
+        var place = map.Items[decoySpot].Position;
+        var line = place - motor.Position;
+        var near = line.Flat <= DecoyReach && line.Length <= 1.5f && map.Clear(motor.Position + new Vec3(0, Perception.EyeHeight, 0), place);
+        var wish = near ? default : motor.Toward(place, now);
+        if (now > decoyUntil || !near && (motor.Arrived || wish.Flat < 0.01f || motor.RouteLeft > 10))
+        {
+            motor.GiveUp(place, now + 30000);
+            motor.Stop();
+            decoySpot = -1;
+            return null;
+        }
+        State = "going to put down a fake virus";
+        if (line.Flat < 3) aim.Turn(line.Heading, skill.TurnSpeed, seconds); else Watch(wish, now, seconds);
+        if (near && MathF.Abs(Angle.Wrap(line.Heading - aim.Look)) < 0.3f && hands.UseSkill(slot, now))
+        {
+            log($"{hands.Who.Name}: Fake Virus on the {map.Items[decoySpot].Kind} spot at {place}, {line.Flat:0.0} m away");
+            decoys.Add(decoySpot);
+            (decoyAt, decoyAgain) = (now, now + 8000);
+            motor.Stop();
+        }
+        return new(wish, JogSpeed);
     }
 
     public bool Pistol => pistol;
@@ -70,7 +174,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         var glock = hands.Who.Name is "Night Howl" or "Tundra" || hands.Who.Name == "Canine" && !skill.Spray;
         if (glock && !hands.SidearmFails)
         {
-            var small = !skill.Spray || choice.Contact is not { Creature: true } || hands.Who.Name == "Tundra" && hands.SkillIn(0, now) == 0;
+            var small = !skill.Spray || choice.Contact is not { Creature: true };
             if (now - choseAt >= 5000 && small != pistol) (pistol, choseAt) = (small, now);
             return;
         }
@@ -96,8 +200,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         if (ahead is not null)
         {
             var line = ahead.Place - motor.Position;
-            if (line.Flat < 1.3f) { hands.RushLanded(now); return default; }
-            aim.Turn(line.Heading, 1.5f, seconds);
+            if (line.Flat > 1.3f) aim.Turn(line.Heading, 1.5f, seconds);
         }
         return new(Vec3.Along(aim.Look) * 3, Hands.RushSpeed, Gain: 12);
     }
@@ -161,8 +264,6 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
                 SkillKind.Deploy => seen && choice.Goal == Goal.Fight && d < (s.Keep > 5 ? 15 : 10),
                 SkillKind.Drone => choice.Goal is Goal.Fight or Goal.Hunt && (foe is null || d < 20),
                 SkillKind.Sense => foe is null ? choice.Goal is Goal.Hunt or Goal.Patrol : seen && d is > 5 and < 25,
-                SkillKind.Decoy => (foe is null || d > 4) && !decoys.Any(p => (p - motor.Position).Flat < 4)
-                    && (perception.EmptySpot(motor.Map, motor.Position, 2.5f) is not null || Waited(slot) > 4000),
                 SkillKind.Cloak => seen && choice.Goal == Goal.Fight && d is > 3 and < 14 && (hands.SkillIn(1 - slot, now) == 0 || Health < 0.4f),
                 SkillKind.Stance => seen && choice.Goal == Goal.Fight && d < 18 && (hands.RifleRounds < 8 || foe!.Creature && d < 10),
                 SkillKind.Hook => seen && choice.Goal == Goal.Fight && d is > 4 and < 20 && ahead < 0.12f,
@@ -178,15 +279,8 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             if (s.Kind == SkillKind.Trap) trappedAt = now;
             if (s.Kind == SkillKind.Cloak) preyAgain = 0;
             if (s.Keep > 0) (anchor, leash, anchorUntil) = (motor.Position, s.Keep, now + s.Lasts * 1000L);
-            if (s.Kind == SkillKind.Decoy)
-            {
-                decoys.Add(motor.Position);
-                if (decoys.Count > 3) decoys.RemoveAt(0);
-            }
             return;
         }
-
-        long Waited(int slot) => now - hands.SkillSince(slot);
     }
 
     private Order Dodge(long now, Contact? target, float seconds)

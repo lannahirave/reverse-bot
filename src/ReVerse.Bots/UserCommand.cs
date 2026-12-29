@@ -5,13 +5,15 @@ namespace ReVerse.Bots;
 [Flags]
 internal enum Intent : ushort
 {
-    Idle = 1, LightWheel = 2, Move = 4, Jog = 8, Hold = 0x10, HoldWheel = 0x20, HoldWalk = 0x40, Focus = 0x100
+    None = 0, Idle = 1, LightWheel = 2, Move = 4, Jog = 8, Hold = 0x10, HoldWheel = 0x20, HoldWalk = 0x40, Focus = 0x100,
+    Stance = 0x800
 }
 
 [Flags]
 internal enum Trigger : ushort
 {
     None = 0, Attack = 4, Reload = 8, ChangeWeapon = 0x10, Dodge = 0x800,
+    LoadDart = 0x80,
     Skill1 = 0x1000, Skill2 = 0x2000, Skill1Upper = 0x4000, Skill2Upper = 0x8000
 }
 
@@ -35,6 +37,7 @@ internal sealed record UserCommand
     public uint WeaponSync { get; init; }
     public uint Shell { get; init; }
     public uint Spread { get; init; }
+    public int SkillVersion { get; init; }
     public ushort CreatureActions { get; init; }
     public float SpeedRate { get; init; } = 1;
 

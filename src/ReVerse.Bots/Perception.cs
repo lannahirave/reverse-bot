@@ -122,14 +122,33 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
         lastContact = now;
     }
 
-    public Vec3? EmptySpot(NavMap? map, Vec3 position, float reach)
+    public Mine? Mine(NavMap? map, Vec3 position, float look, ICollection<Mine> skip)
     {
-        if (map is null) return null;
-        for (var i = 0; i < map.Items.Length; i++)
-            if (map.Items[i].Kind == Item.Virus && world.Items.GetValueOrDefault(i) == 0 && MathF.Abs(map.Items[i].Position.Y - position.Y) < 1.7f
-                && (map.Items[i].Position - position).Flat < reach) return map.Items[i].Position;
-        return null;
+        var (best, least) = ((Mine?)null, Math.Min(skill.Items, 16));
+        foreach (var mine in world.Mines)
+        {
+            var line = mine.Place - position;
+            if (mine.Slot != world.OwnSlot && line.Flat < least && MathF.Abs(Angle.Wrap(line.Heading - look)) < skill.View && !skip.Contains(mine)
+                && Lies(map, position, mine)) (best, least) = (mine, line.Flat);
+        }
+        return best;
     }
+
+    public bool Lies(NavMap? map, Vec3 position, Mine mine) => world.Mines.Contains(mine)
+        && (map is null || map.Clear(position + new Vec3(0, EyeHeight, 0), mine.Place + new Vec3(0, 0.3f, 0)));
+
+    public int FreeSpot(NavMap map, Vec3 position, float reach, Func<int, bool> skip)
+    {
+        var (best, least) = (-1, reach);
+        for (var i = 0; i < map.Items.Length; i++)
+        {
+            var line = map.Items[i].Position - position;
+            if (line.Flat < least && MathF.Abs(line.Y) < 1.7f && !Fake(i) && !skip(i)) (best, least) = (i, line.Flat);
+        }
+        return best;
+    }
+
+    public bool Fake(int spot) => world.Items.GetValueOrDefault(spot) == IWorld.FakeVirus;
 
     private Vec3 Off(float by) => new Vec3(random.NextSingle() * 2 - 1, 0, random.NextSingle() * 2 - 1) * by;
 
@@ -141,6 +160,21 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
         if (enemy is null) return null;
         nextHunch = now + 5000;
         return enemy.Position + Off(skill.Guess);
+    }
+
+    public bool Strikes(NavMap? map, Vec3 eye, Vec3 aim, long now)
+    {
+        var ray = (aim - eye) * (1 / Math.Max(0.01f, (aim - eye).Length));
+        foreach (var other in world.Actors)
+        {
+            if (other.Slot == world.OwnSlot || !other.Alive || other.Protected(now)) continue;
+            var line = other.Position + new Vec3(0, 0.95f, 0) - eye;
+            var along = line.X * ray.X + line.Y * ray.Y + line.Z * ray.Z;
+            var miss = line - ray * along;
+            if (along > 0 && miss.Flat < (other.Creature ? 0.5f : 0.3f) && MathF.Abs(miss.Y) < 0.9f
+                && (map is null || map.Clear(eye, other.Position + new Vec3(0, ChestHeight, 0)))) return true;
+        }
+        return false;
     }
 
     public static bool CanSee(NavMap? map, Vec3 from, Vec3 to) =>

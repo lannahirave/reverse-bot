@@ -19,6 +19,7 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
     private long since;
 
     public Choice Current { get; private set; } = new(Goal.Patrol, 0);
+    public IReadOnlyList<int> Decoys { get; set; } = [];
 
     public void Reset() => (Current, challenger, since) = (new(Goal.Patrol, 0), default, 0);
 
@@ -97,6 +98,7 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
         {
             if (what == 0 || spot >= map.Items.Length) continue;
             var (kind, place) = map.Items[spot];
+            if (what == IWorld.FakeVirus) kind = Decoys.Contains(spot) ? Item.None : Item.Virus;
             var distance = (place - position).Flat + MathF.Abs(place.Y - position.Y) * 2;
             if (spot == Current.Spot) distance -= Margin;
             if (distance > skill.Items || motor.GaveUp(place, now)) continue;

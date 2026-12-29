@@ -10,7 +10,7 @@ internal sealed class GameSession : IWorld
         PrivateReady = 0xc3b96aff, SelectSurvivor = 0x561e7170, AskStage = 0xa70f4ee6, Stage = 0x3ca5c326, StartGame = 0x2f33dcc5,
         DataCheck = 0x391c5c75, Damage = 0xb9ad9f50, FinalState = 0xf67ef985, ResultState = 0x56ca99c3;
     private const uint ItemManager = 0x87f9b06b, ItemChanged = 0x0757b96e, ItemTaken = 0xa2149808, ItemFull = 0x186e10ad,
-        OwnDamage = 0x5ce3f41b, AdjustAmmo = 0xee4b8724, ItemCount = 0xf98c2599, Reaction = 0xe86c23b5;
+        SkillStart = 0xf3665dce, OwnDamage = 0x5ce3f41b, AdjustAmmo = 0xee4b8724, ItemCount = 0xf98c2599, Reaction = 0xe86c23b5;
     private const long CreatureGuard = 229, HealGuard = 32, HealState = 0x292242cf;
     private readonly Dictionary<(long Slot, long Tag), int> addOns = [];
     private readonly Dictionary<uint, long> healedAt = [];
@@ -55,6 +55,9 @@ internal sealed class GameSession : IWorld
     private uint commandTarget;
     private readonly uint itemTarget;
     private readonly Dictionary<int, int> items = [];
+    private const uint LandmineShell = 3, LandmineWeapon = 0x9200;
+    private readonly List<Mine> mines = [];
+    private (long Slot, long At) blast = (-1, 0);
 
     public GameSession(uint selfNonce, uint remoteNonce, byte index, string name, string accountId,
         Action<byte[]> send, Action<string> log, Survivor? who = null, bool openMatch = false)
@@ -84,6 +87,7 @@ internal sealed class GameSession : IWorld
     public Survivor Who { get; private set; }
     public Survivor Next { get; set; }
     public IReadOnlyDictionary<int, int> Items => items;
+    public IReadOnlyList<Mine> Mines => mines;
 
     public event Action<Actor>? Spawned;
 
@@ -149,6 +153,7 @@ internal sealed class GameSession : IWorld
         addOns.Clear();
         healedAt.Clear();
         items.Clear();
+        mines.Clear();
         Own = null;
         inLobby = true;
         MatchOver?.Invoke();
@@ -225,6 +230,7 @@ internal sealed class GameSession : IWorld
         (byte, byte[])? extra = null;
         if (command is not null && Own is not null && !Ended)
         {
+            if (command.SkillVersion != 0) Rpc(commandTarget, SkillStart, command.SkillVersion);
             var (bits, bytes) = command.Encode();
             extra = (0x30, GamePacking.Literal(Compose(0, commandTarget, UserCmd, 0, bits, bytes)));
         }
@@ -408,22 +414,52 @@ internal sealed class GameSession : IWorld
         for (var i = 3; i + 2 < v.Length; i++)
         {
             Vec3? position = null;
+            object? turn = null;
             if (v[i] is 23L && v[i + 1] is long or ulong)
             {
                 var packed = v[i + 1] is long l ? (ulong)l : (ulong)v[i + 1]!;
                 if (packed < 1UL << 40) continue;
-                position = actor.Base = Vec3.FromSync(packed);
+                (position, turn) = (actor.Base = Vec3.FromSync(packed), v[i + 2]);
             }
             else if (v[i] is 36L or 37L && v[i + 1] is 10L && v[i + 2] is object?[] delta && Vec3.FromDelta(delta) is { } offset)
-                position = actor.Base + offset;
+                (position, turn) = (actor.Base + offset, v.ElementAtOrDefault(v[i] is 37L ? i + 3 : i + 4));
             if (position is not { } p) continue;
+            if (turn is long packedTurn) actor.Heading = Turned(packedTurn);
             var elapsed = now - actor.MovedAt;
             if (elapsed is > 0 and < 1000) actor.Velocity = (p - actor.Position) * (1000f / elapsed) * 0.5f + actor.Velocity * 0.5f;
             else if (elapsed >= 1000) actor.Velocity = default;
             if (actor.Velocity.Length > 12) actor.Velocity = default;
             (actor.Position, actor.MovedAt) = (p, now);
+            break;
+        }
+        Laid(actor, v);
+    }
+
+    private static float Turned(long packed) => Angle.Wrap((packed / 1625 % 1625 - 812) * MathF.Tau / 1625);
+
+    private void Laid(Actor actor, object?[] v)
+    {
+        for (var i = 3; i + 2 < v.Length; i++)
+        {
+            if (v[i] is not 45L || v[i + 1] is not 56L || v[i + 2] is not long word || word is < 0 or > uint.MaxValue || actor.Shell == word) continue;
+            actor.Shell = (uint)word;
+            if (word >> 16 != LandmineShell) return;
+            if (mines.Where(m => m.Slot == actor.Slot).ToArray() is { Length: >= Mine.Most } old) mines.Remove(old[0]);
+            mines.Add(new(actor.Slot, Mine.Laid(actor.Position, now - actor.MovedAt > 250 ? default : actor.Velocity, actor.Heading)));
+            log($"slot {actor.Slot} has put a landmine at {mines[^1].Place}");
             return;
         }
+    }
+
+    private void Gone(long attacker, long victim, long weapon, Vec3 place)
+    {
+        var own = (weapon & 0xffff) == LandmineWeapon;
+        if (own && blast.Slot == attacker && now - blast.At < 100) return;
+        if (own) blast = (attacker, now);
+        else if (victim != -1) return;
+        if (mines.Where(m => !own || m.Slot == attacker).MinBy(m => (m.Place - place).Length) is not { } mine || (mine.Place - place).Length > (own ? Mine.Blast + 1 : 1)) return;
+        mines.Remove(mine);
+        log($"the landmine of slot {mine.Slot} is gone");
     }
 
     private bool Died(Actor actor, object?[] v)
@@ -481,6 +517,8 @@ internal sealed class GameSession : IWorld
         else if (message == Damage && v.Length > 7 && v[2] is long damage && v[6] is long attacker && v[7] is long victim)
         {
             if (actors.Values.FirstOrDefault(a => a.Slot == victim && a.Alive) is { } hurt && !hurt.Protected(now)) hurt.Taken += (int)damage;
+            if (mines.Count > 0 && v.Length > 12 && v[3] is byte[] { Length: >= 12 } at && v[12] is long weapon)
+                Gone(attacker, victim, weapon, new(BitConverter.ToSingle(at, 0), BitConverter.ToSingle(at, 4), BitConverter.ToSingle(at, 8)));
             Hit?.Invoke((int)attacker, (int)victim, (int)damage);
         }
         else if (message == ItemChanged && target == ItemManager)

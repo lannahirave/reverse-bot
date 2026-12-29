@@ -6,7 +6,8 @@ internal sealed class Actor
     public required long Generation { get; init; }
     public required string Prefab { get; init; }
     public uint ObjectId { get; init; }
-    public float Heading { get; init; }
+    public float Heading { get; set; }
+    public uint Shell { get; set; }
     public bool Creature => Prefab.Contains("/BOW/");
     public Vec3 Position { get; set; }
     public Vec3 Velocity { get; set; }
@@ -23,6 +24,17 @@ internal sealed class Actor
         : new[] { "Hunk", "Howl" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 550 : 500;
 }
 
+internal sealed class Mine(int slot, Vec3 place)
+{
+    public const float Blast = 4;
+    public const int Most = 2;
+    public int Slot { get; } = slot;
+    public Vec3 Place { get; } = place;
+
+    public static Vec3 Laid(Vec3 position, Vec3 velocity, float heading) =>
+        position + velocity * 0.2f + Vec3.Along(heading - MathF.PI / 2) * 0.44f + new Vec3(0, 0.06f, 0);
+}
+
 internal interface IWorld
 {
     IEnumerable<Actor> Actors { get; }
@@ -32,6 +44,9 @@ internal interface IWorld
     bool Ended { get; }
 
     IReadOnlyDictionary<int, int> Items { get; }
+    const int FakeVirus = 6;
+
+    IReadOnlyList<Mine> Mines { get; }
 
     event Action<Actor>? Spawned;
     event Action<int, int, int>? Hit;

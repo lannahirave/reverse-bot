@@ -23,7 +23,18 @@ internal enum SkillKind
 }
 
 internal sealed record SurvivorSkill(string Name, SkillKind Kind, int Cooldown, int Motion, int Busy, (int Ms, int Bits)[] Word,
-    int Damage = 0, float Keep = 0, int Lasts = 0, int Shell = 0);
+    int Damage = 0, float Keep = 0, int Lasts = 0, int Shell = 0, float Pace = 99)
+{
+    public const int Standing = 4, Jogging = 5;
+    public int Version(bool jogging) => Motion != 1 ? 0 : Kind switch
+    {
+        SkillKind.Hook => Standing,
+        SkillKind.Melee => Name == "Backflip" ? 0 : Standing,
+        SkillKind.Mine or SkillKind.Deploy => jogging ? Jogging : Standing,
+        _ => 0
+    };
+    public bool Aimed => Kind is SkillKind.Decoy or SkillKind.Hook or SkillKind.Trap or SkillKind.Flash or SkillKind.Mine;
+}
 
 internal sealed record Survivor(string Name, int Type, string[] Prefab, int Health, int Stamina, int Charge, Gun Sidearm, Gun Primary,
     int Reserve, SurvivorSkill First, SurvivorSkill Second, object?[] Selection)
@@ -46,7 +57,7 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
             Blow("Kick", 450, 850), new("Dual Wield", SkillKind.Dual, 12, 0, 0, []),
             [1, 0, 0, new object?[] { 0, 1, 0, 0, 3, 2 }, new object?[] { 2, 37 }, new object?[] { 256, 20480 }, 65534, 65534]),
         new("Claire", 2, ["Claire"], 600, 2, 7000, QuickDraw, MQ11, 60,
-            new("ETrap", SkillKind.Trap, 12, 2, 1120, [(1120, 1)], Shell: 5), new("First Aid", SkillKind.Heal, 10, 2, 1030, [(650, 1), (380, 3)]),
+            new("ETrap", SkillKind.Trap, 12, 2, 1120, [(1120, 1)], Shell: 5, Pace: 0.2f), new("First Aid", SkillKind.Heal, 10, 2, 1000, [(600, 1), (400, 3)]),
             [2, 0, 0, new object?[] { 1, 1, 1, 1, 4, 1 }, new object?[] { 72, 3 }, new object?[] { 512, 24576 }, 256, 65534]),
         new("HUNK", 3, ["Hunk"], 550, 3, 5000, MUP, LE5, 40,
             Blow("Hidden Blade", 400, 1350), new("Stealth", SkillKind.Cloak, 14, 0, 0, [(10000, 1)], Lasts: 10),
@@ -58,10 +69,10 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
             Blow("Charge Fist", 400), new("Tough", SkillKind.Armor, 10, 1, 1200, [(1200, 1)]),
             [7, 0, 0, new object?[] { 1, 1, 0, 2, 4, 2 }, new object?[] { 0, 21 }, new object?[] { 1024, 25344 }, 65534, 65534]),
         new("Ada", 6, ["Ada"], 500, 3, 5000, Broom, Crossbow, 12,
-            Blow("Backflip", 450, 670), new("Pipe Bomb Arrow", SkillKind.Hook, 12, 1, 1380, [(1380, 1)]),
+            Blow("Backflip", 450, 670), new("Pipe Bomb Arrow", SkillKind.Hook, 12, 1, 1633, [(1633, 1)], Pace: 0.4f),
             [6, 0, 0, new object?[] { 0, 0, 0, 0, 0, 1 }, new object?[] { 0, 3 }, new object?[] { 1280, 33024 }, 3, 65534]),
         new("Umber Eyes", 8, ["Umber"], 600, 3, 9000, M45, M110, 12,
-            new("Flash Grenade", SkillKind.Flash, 7, 2, 1100, [(440, 1), (660, 3)]),
+            new("Flash Grenade", SkillKind.Flash, 7, 2, 1100, [(440, 1), (660, 3)], Pace: 1),
             new("Night Vision", SkillKind.Sense, 5, 2, 700, [(700, 1), (10000, 3)], Lasts: 10),
             [8, 0, 0, new object?[] { 1, 1, 1, 1, 4, 1 }, new object?[] { 5, 3 }, new object?[] { 2304, 33536 }, 65534, 65534]),
         new("Canine", 9, ["Canine"], 500, 1, 2000, Glock, AKM, 38,
@@ -69,7 +80,7 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
             new("Smell Search", SkillKind.Sense, 12, 2, 940, [(940, 1), (12000, 3)], Lasts: 12),
             [9, 0, 0, new object?[] { 1, 1, 1, 1, 4, 1 }, new object?[] { 3, 5 }, new object?[] { 2048, 25344 }, 65534, 65534]),
         new("Lobo", 10, ["Lobo"], 600, 2, 8000, Glock, PKM, 60,
-            new("Attack Stance", SkillKind.Stance, 15, 0, 0, [(15000, 1)], Lasts: 15), new("Charge", SkillKind.Charge, 7, 1, 2900, [(2900, 1)], 200),
+            new("Attack Stance", SkillKind.Stance, 15, 0, 0, [(15000, 1)], Lasts: 15), new("Charge", SkillKind.Charge, 7, 1, 2600, [(2600, 1)], 200),
             [10, 0, 0, new object?[] { 1, 1, 1, 1, 4, 1 }, new object?[] { 5, 72 }, new object?[] { 2048, 33792 }, 65534, 65534]),
         new("Night Howl", 11, ["NightH", "Howl"], 550, 2, 7000, Glock, AKM, 38,
             new("Sonic Jam", SkillKind.Deploy, 10, 1, 700, [(700, 1)], Keep: 5, Lasts: 15, Shell: 6),

@@ -36,6 +36,7 @@ internal sealed class Brain
         hands = new(skill, random);
         aim = new(skill, random);
         human = new(perception, motor, hands, aim, skill, Temper, random, log);
+        decision.Decoys = human.Decoys;
         creature = new(perception, motor, aim, gait, skill, random, log);
         world.Spawned += Spawn;
         world.Hit += Hit;
@@ -107,7 +108,7 @@ internal sealed class Brain
         {
             if (spot >= map.Items.Length || map.Items[spot].Kind != Item.Herb) continue;
             if (what == 0 && herbs.GetValueOrDefault(spot) != 0) perception.Herb(map.Items[spot].Position, HerbHealth);
-            herbs[spot] = what;
+            herbs[spot] = what == IWorld.FakeVirus ? 0 : what;
         }
     }
 
@@ -189,8 +190,6 @@ internal sealed class Brain
         return self.Creature ? Creature(now, step, first) : Human(now, step, order, first, seconds);
     }
 
-    private Vec3? place;
-
     private UserCommand Human(long now, Vec3 step, Order order, bool first, float seconds)
     {
         var moving = step.Flat > 0.0005f;
@@ -200,25 +199,34 @@ internal sealed class Brain
         else if (moving && !dodging)
             facing = Angle.Turn(facing, step.Heading, 12 * seconds);
         var eye = motor.Position + new Vec3(0, Perception.EyeHeight, 0);
-        place = hands.Placing(now) ? place ?? motor.Position + Vec3.Along(facing) * 1.3f + new Vec3(0, 0.9f, 0) : null;
+        var kind = hands.Placing(now) ? hands.Doing(now)!.Kind : (SkillKind?)null;
+        var place = kind == SkillKind.Decoy ? human.DecoyPlace : null;
+        var spot = kind == SkillKind.Trap ? order.Target is { } trapped ? trapped.Place : motor.Position + Vec3.Along(facing) * 4 : order.Point;
+        var point = place ?? (hold ? aim.Point(eye, order.Target, hands.Burst, now, place: spot) : default);
+        if (hands.Dart && hands.Trigger == Trigger.Attack) hands.DartHits = perception.Strikes(motor.Map, eye, point, now);
+        var body = hands.Doing(now) is { Motion: 1 } || kind is not null;
+        var intent = hands.StanceStarts(now) ? Intent.Stance : body ? hands.SkillStarts(now) && hands.Doing(now)!.Motion == 1 ? Intent.None : Intent.Idle
+            : dodging ? hands.DodgeStarts(now) ? Intent.Jog : Intent.Idle
+            : hold ? moving ? Intent.HoldWalk | Intent.Focus : Intent.Hold | Intent.Focus : moving ? Intent.Jog : Intent.Idle;
+        hands.Jogging = intent == Intent.Jog;
         return new UserCommand
         {
             Time = now - spawnedAt + 4,
             Position = motor.Position,
             Facing = facing,
-            MovePower = moving ? 1 : 0,
+            MovePower = moving && kind is not SkillKind.Hook ? 1 : 0,
             MoveHeading = dodging ? hands.DodgeHeading : moving ? step.Heading : facing,
             Look = aim.Look,
             Hold = hold,
             Eye = eye,
-            Aim = hands.Placing(now) ? place!.Value : hold ? aim.Point(eye, order.Target, hands.Burst, now) : default,
-            Intent = dodging ? hands.DodgeStarts(now) ? Intent.Jog : Intent.Idle
-                : hold ? moving ? Intent.HoldWalk | Intent.Focus : Intent.Hold | Intent.Focus : moving ? Intent.Jog : Intent.Idle,
+            Aim = point,
+            Intent = intent,
             Trigger = hands.Trigger,
             TriggerId = hands.TriggerId,
             Skills = hands.Skills,
             WeaponSync = now - spawnedAt < 20 ? 0 : hands.WeaponSync,
             Shell = hands.Shell,
+            SkillVersion = hands.SkillVersion(now),
             Spread = first ? 0 : hands.Spread
         };
     }
