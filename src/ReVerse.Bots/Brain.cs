@@ -2,7 +2,6 @@ namespace ReVerse.Bots;
 
 internal sealed class Brain
 {
-    private const float CreatureEye = 1.8f;
     private const int HerbHealth = 200, AmmoBox = 40, StunTime = 550, HeavyStunTime = 1800;
 
     private readonly IWorld world;
@@ -45,6 +44,7 @@ internal sealed class Brain
         world.Reserve += hands.Carried;
         world.Received += Received;
         world.Refused += Refused;
+        world.Armed += Armed;
         world.Staggered += Staggered;
         world.MatchOver += MatchOver;
     }
@@ -123,6 +123,13 @@ internal sealed class Brain
         }
     }
 
+    private void Armed(int type)
+    {
+        var heavy = Heavy.OfType(type);
+        log(heavy is null ? $"picked up a super weapon the bots cannot use: {type:x4}" : $"picked up: {heavy.Name}");
+        hands.Arm(heavy);
+    }
+
     private void Refused(Item item)
     {
         if (item == Item.Virus) capsules = 2;
@@ -169,8 +176,8 @@ internal sealed class Brain
                 var share = self.Creature ? creature.Health : Math.Clamp(health / maxHealth, 0, 1);
                 human.Health = share;
                 if (decision.Update(now, motor.Position, new(self.Creature, share,
-                    hands.Dual || hands.Stance || human.Pistol ? hands.Full : hands.RifleRounds,
-                    hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000), motor, alarm))
+                    hands.Dual || hands.Stance || hands.HeavyOut || human.Pistol ? hands.Full : hands.RifleRounds,
+                    hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000, hands.Heavy is not null), motor, alarm))
                     if (self.Creature) creature.Switch(); else human.Switch();
                 alarm = false;
             }
@@ -202,7 +209,9 @@ internal sealed class Brain
         var kind = hands.Placing(now) ? hands.Doing(now)!.Kind : (SkillKind?)null;
         var place = kind == SkillKind.Decoy ? human.DecoyPlace : null;
         var spot = kind == SkillKind.Trap ? order.Target is { } trapped ? trapped.Place : motor.Position + Vec3.Along(facing) * 4 : order.Point;
-        var point = place ?? (hold ? aim.Point(eye, order.Target, hands.Burst, now, place: spot) : default);
+        var heavy = hands.HeavyOut && order.Target is not null;
+        var far = order.Target is { } aimed ? (aimed.Place - motor.Position).Flat : 0;
+        var point = place ?? (hold ? aim.Point(eye, order.Target, hands.Burst, now, hands.Lead(far), spot, heavy ? hands.Lift(far) : null) : default);
         if (hands.Dart && hands.Trigger == Trigger.Attack) hands.DartHits = perception.Strikes(motor.Map, eye, point, now);
         var body = hands.Doing(now) is { Motion: 1 } || kind is not null;
         var intent = hands.StanceStarts(now) ? Intent.Stance : body ? hands.SkillStarts(now) && hands.Doing(now)!.Motion == 1 ? Intent.None : Intent.Idle
@@ -234,7 +243,7 @@ internal sealed class Brain
     private UserCommand Creature(long now, Vec3 step, bool first)
     {
         var walking = (gait.Word & 1) != 0;
-        var eye = motor.Position + new Vec3(0, CreatureEye, 0);
+        var eye = motor.Position + new Vec3(0, CreatureTactics.Eye, 0);
         return new UserCommand
         {
             Time = now - spawnedAt + 4,
@@ -246,7 +255,7 @@ internal sealed class Brain
             Look = aim.Look,
             Hold = creature.Aiming,
             Eye = eye,
-            Aim = creature.Aiming ? aim.Point(eye, creature.Victim, 0, now, creature.Lead) : default,
+            Aim = creature.Aiming ? aim.Point(eye, creature.Victim, 0, now, creature.Lead, creature.Mark) : default,
             WeaponSync = now - spawnedAt < 20 ? 0 : hands.WeaponSync,
             SpeedRate = creature.SpeedRate,
             CreatureActions = first ? (ushort)0 : gait.Word

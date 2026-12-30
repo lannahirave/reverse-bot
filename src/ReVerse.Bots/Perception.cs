@@ -25,6 +25,7 @@ internal sealed class Contact(Actor actor)
     public long SightedAt { get; set; } = -100000;
     public long Since { get; set; } = -1;
     public long HurtAt { get; set; } = -100000;
+    public long FightsAt { get; set; } = -100000;
     public float Blur { get; set; }
     public bool Creature => Actor.Creature;
     public int Healed { get; set; }
@@ -118,7 +119,8 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
             var distance = (enemy.Position - position).Flat;
             if (victim != world.OwnSlot && attacker != world.OwnSlot && distance > 45) continue;
             Noise(now, enemy, victim == world.OwnSlot ? distance * 0.05f : distance * 0.12f);
-            if (victim == world.OwnSlot && contacts.TryGetValue(slot, out var c)) c.HurtAt = now;
+            if (!contacts.TryGetValue(slot, out var c)) continue;
+            if (victim == world.OwnSlot) c.HurtAt = now; else if (attacker != world.OwnSlot) c.FightsAt = now;
         }
     }
 

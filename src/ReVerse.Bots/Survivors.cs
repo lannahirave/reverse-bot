@@ -2,6 +2,22 @@ namespace ReVerse.Bots;
 
 internal sealed record Gun(string Name, int Type, int Index, int Magazine, bool Automatic, int Interval = 420, float Ideal = 9, float Far = 18, int Load = 2600, int Rapid = 0);
 
+internal sealed record Heavy(string Name, int Type, int Item, int Index, float Speed, Gun Gun, int Shell = 0, float Drop = 0, float Blast = 0)
+{
+    private static Gun One(string name, int type, int index, float ideal, float far) => new(name, type, index, 1, false, 5000, ideal, far);
+    private static Heavy Launcher(string name, int type, int item, int index, float speed) => new(name, type, item, index, speed, One(name, type, index, 9, 13), Drop: 1.75f, Blast: 3);
+    private static readonly Heavy[] All =
+    [
+        new("rocket launcher", 0x7000, 22, 45, 20, One("rocket launcher", 0x7000, 45, 10, 18), Blast: 4),
+        Launcher("grenade launcher", 0x7200, 23, 47, 20), Launcher("acid launcher", 0x7201, 24, 48, 20),
+        Launcher("MGL", 0x7300, 26, 50, 25), Launcher("MGL with acid", 0x7301, 27, 51, 25),
+        new("SparkShot", 0x7400, 30, 54, 0, One("SparkShot", 0x7400, 54, 7, 14), 10)
+    ];
+    public static Heavy? OfType(int type) => All.FirstOrDefault(h => h.Type == type);
+    public static Heavy? OfItem(int item) => All.FirstOrDefault(h => h.Item == item);
+    public float Flight(float distance) => Speed == 0 ? 0 : distance / Speed;
+}
+
 internal enum Coin
 {
     Health = 1, Stamina = 2,
@@ -62,6 +78,8 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
 
     public long Recharge(int slot) => slot == 0 ? Recharge(First) : Recharge(Second);
     private long Recharge(SurvivorSkill skill) => skill.Cooldown * 10L * (100 - Percent(skill.Faster));
+
+    public static int HealthBonus(bool creature, int level) => (creature, level) switch { (_, <= 0) => 0, (true, 1) => 15, (true, 2) => 23, (true, _) => 30, (false, 1) => 10, (false, 2) => 15, _ => 20 };
 
     private int Percent(Coin kind) => Coins.FirstOrDefault(c => c.Kind == kind).Level switch { 1 => 10, 2 => 15, 3 => 20, _ => 0 };
 

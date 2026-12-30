@@ -41,7 +41,7 @@ internal static class Program
         foreach (var survivor in Survivor.All)
             jobs.Add(output => { output.WriteLine(survivor.Name); return new Arena(maps.First(m => m.Name == "rpd"), 3, 4, 1, false, [survivor], output).Run(seconds); });
 
-        var failed = (ConnectionCheck.Run() == 0 ? 0 : 1) + MineCheck.Run(Console.Out) + CoinCheck.Run(Console.Out);
+        var failed = (ConnectionCheck.Run() == 0 ? 0 : 1) + MineCheck.Run(Console.Out) + CoinCheck.Run(Console.Out) + HeavyCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps"));
         Parallel.ForEach(jobs, job =>
         {
             var output = new StringWriter();
@@ -54,14 +54,14 @@ internal static class Program
                 if (result != 0) failed++;
             }
         });
-        Console.WriteLine(failed == 0 ? $"ALL PASS ({jobs.Count + 3} checks)" : $"{failed} OF {jobs.Count + 3} CHECKS FAILED");
+        Console.WriteLine(failed == 0 ? $"ALL PASS ({jobs.Count + 4} checks)" : $"{failed} OF {jobs.Count + 4} CHECKS FAILED");
         return failed == 0 ? 0 : 1;
     }
 
     private static void Help() => Console.WriteLine("""
         ReVerse.Bots.Tests - checks without a server and without the game
 
-          (no arguments)     the connection, landmines, coins, routes on every map, and simulated matches with every skill and character
+          (no arguments)     the connection, landmines, coins, super weapons, routes on every map, and simulated matches with every skill and character
           --seconds S        length of a simulated match (default 300)
           --map NAME         one simulated match alone, with --skill 0-4, --bots N, --seed N, --characters LIST, --verbose
           --no-pause         do not wait for a key before closing

@@ -83,7 +83,7 @@ internal static class Program
         settings = settings with
         {
             Bots = int.TryParse(await Ask($"How many bots (1-{BotCatalog.MaxBots})", settings.Bots.ToString()), out var bots) ? Math.Clamp(bots, 1, BotCatalog.MaxBots) : 1,
-            Skill = int.TryParse(await Ask("Skill: " + string.Join(", ", BotCatalog.Skills.Select(s => $"{(int)s} {s.ToString().ToLowerInvariant()}")), settings.Skill.ToString()), out var skill) ? Math.Clamp(skill, 0, 3) : 1
+            Skill = int.TryParse(await Ask("Skill: " + string.Join(", ", BotCatalog.Skills.Select(s => $"{(int)s} {s.ToString().ToLowerInvariant()}")), settings.Skill.ToString()), out var skill) ? Math.Clamp(skill, 0, BotCatalog.Skills.Count - 1) : 1
         };
         Save(settings);
         while (true)

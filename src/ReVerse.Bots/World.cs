@@ -19,7 +19,9 @@ internal sealed class Actor
     public static int SpawnProtection(bool creature, int level) => creature && level > 0 ? 4000 + Math.Min(level, 3) * 1000 : 3000;
     public bool Alive { get; set; } = true;
     public int Taken { get; set; }
-    public int MaxHealth => Creature ? Form.Of(Prefab).Health
+    public int Tougher { get; init; }
+    public int MaxHealth => Usual * (100 + Tougher) / 100;
+    private int Usual => Creature ? Form.Of(Prefab).Health
         : new[] { "Leon", "Claire", "Umber", "Lobo" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 600
         : new[] { "Hunk", "Howl" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 550 : 500;
 }
@@ -51,6 +53,7 @@ internal interface IWorld
     event Action<Actor>? Spawned;
     event Action<int, int, int>? Hit;
     event Action<Item>? Received;
+    event Action<int>? Armed;
     event Action<Item>? Refused;
     event Action<int>? Health;
     event Action<bool, bool, int>? Magazine;

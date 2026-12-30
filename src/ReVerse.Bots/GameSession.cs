@@ -93,6 +93,7 @@ internal sealed class GameSession : IWorld
 
     public event Action<int, int, int>? Hit;
     public event Action<Item>? Received, Refused;
+    public event Action<int>? Armed;
     public event Action<int>? Health, Reserve;
     public event Action<bool, bool, int>? Magazine;
     public event Action<Vec3, bool>? Staggered;
@@ -382,6 +383,7 @@ internal sealed class GameSession : IWorld
             Slot = slot, Generation = generation, Prefab = prefab, ObjectId = NetId.Object("RGO", objectName),
             Position = new((float)Number(xyz[0]), (float)Number(xyz[1]), (float)Number(xyz[2])), MovedAt = now, SpawnedAt = now,
             ProtectedUntil = now + Actor.SpawnProtection(prefab.Contains("/BOW/"), addOns.GetValueOrDefault((slot, CreatureGuard))),
+            Tougher = Survivor.HealthBonus(prefab.Contains("/BOW/"), addOns.GetValueOrDefault((slot, (int)(prefab.Contains("/BOW/") ? Coin.CreatureHealth : Coin.Health)))),
             Heading = place is [_, object?[] { Length: 4 } q] ? 2 * MathF.Atan2((float)Number(q[1]), (float)Number(q[3])) : 0
         };
         actor.Base = actor.Position;
@@ -525,7 +527,11 @@ internal sealed class GameSession : IWorld
         {
             if (Arg(1) is >= 0 and var spot && Arg(0) is >= 0 and var what) items[(int)spot] = (int)what;
         }
-        else if (target == itemTarget && message == ItemTaken) { if (Kind(Arg(0)) is var taken and not Item.None) Received?.Invoke(taken); }
+        else if (target == itemTarget && message == ItemTaken)
+        {
+            if (Arg(0) >> 24 == 0x53) Armed?.Invoke((int)(Arg(0) & 0xffff));
+            else if (Kind(Arg(0)) is var taken and not Item.None) Received?.Invoke(taken);
+        }
         else if (target == itemTarget && message == ItemFull) { if (Kind(Arg(0)) is var refused and not Item.None) Refused?.Invoke(refused); }
         else if (Own is not null && target == commandTarget) OwnEvent(message, v, Arg);
         else if (target == Events && message == HostLeft && resultsAt >= 0) log(openMatch ? "the match is over" : "the match is over; staying in the lobby");

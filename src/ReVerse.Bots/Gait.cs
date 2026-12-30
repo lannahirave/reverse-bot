@@ -3,12 +3,12 @@ namespace ReVerse.Bots;
 internal sealed class Gait
 {
     public const ushort Start = 0x8201, Loop = 0x8401, End = 0x8800, Pressed = 0x8200;
-    private const int EndTime = 450, PressTime = 60;
+    private const int EndTime = 450, PressTime = 60, LongTap = 100;
     private enum Phase { Stand, Start, Loop, End, Act }
     private Phase phase;
     private long since, until, tapUntil;
     private ushort key;
-    private int pressTime;
+    private int second;
 
     public ushort Word { get; private set; }
     public bool Acting => phase == Phase.Act;
@@ -24,7 +24,7 @@ internal sealed class Gait
     {
         if (phase == Phase.Act)
         {
-            var pressed = now - since < pressTime;
+            var pressed = now - since < (second > 0 ? LongTap : PressTime) || second > 0 && now - since >= second && now - since < second + LongTap;
             Word = pressed ? key : (ushort)0;
             if (now >= until && !pressed) To(Phase.Stand, now);
             return 0;
@@ -47,11 +47,11 @@ internal sealed class Gait
 
     public void Tap(ushort bit, long now) => (key, tapUntil) = (bit, now + PressTime);
 
-    public void Press(ushort bit, int hold, int time, long now)
+    public void Press(ushort bit, int again, int time, long now)
     {
         To(Phase.Act, now);
         tapUntil = 0;
-        (key, pressTime, until) = ((ushort)(bit | (hold > PressTime ? 0x8000 : Pressed)), Math.Max(hold, PressTime), now + time);
+        (key, second, until) = ((ushort)(bit | (again > 0 ? 0x8000 : Pressed)), again, now + time);
         Word = key;
     }
 }

@@ -219,14 +219,28 @@ internal sealed class NavMap
         var length = line.Length;
         for (var s = 0.3f; s < length - 0.4f; s += voxel * 0.5f)
         {
-            var p = a + line * (s / length) - voxelOrigin;
-            if (p.X < 0 || p.Y < 0 || p.Z < 0) continue;
-            int x = (int)(p.X / voxel), y = (int)(p.Y / voxel), z = (int)(p.Z / voxel);
-            if (x >= sizeX || y >= sizeY || z >= sizeZ) continue;
-            var bit = ((long)y * sizeZ + z) * sizeX + x;
-            if ((data[solid + (bit >> 3)] >> (int)(bit & 7) & 1) != 0) return false;
+            if (Solid(a + line * (s / length))) return false;
         }
         return true;
+    }
+
+    public Vec3? Hit(Vec3 a, Vec3 b)
+    {
+        var line = b - a;
+        var length = line.Length;
+        for (var s = 0f; s < length; s += voxel * 0.5f)
+            if (Solid(a + line * (s / length))) return a + line * (Math.Max(0, s - voxel) / length);
+        return null;
+    }
+
+    private bool Solid(Vec3 at)
+    {
+        var p = at - voxelOrigin;
+        if (p.X < 0 || p.Y < 0 || p.Z < 0) return false;
+        int x = (int)(p.X / voxel), y = (int)(p.Y / voxel), z = (int)(p.Z / voxel);
+        if (x >= sizeX || y >= sizeY || z >= sizeZ) return false;
+        var bit = ((long)y * sizeZ + z) * sizeX + x;
+        return (data[solid + (bit >> 3)] >> (int)(bit & 7) & 1) != 0;
     }
 }
 
