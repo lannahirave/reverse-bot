@@ -169,7 +169,7 @@ internal static class Program
         {
             if (File.Exists(SettingsFile) && JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsFile)) is { } saved
                 && Uri.TryCreate(saved.Server, UriKind.Absolute, out _))
-                return saved with { Skill = Math.Clamp(saved.Skill, 0, 3) };
+                return saved with { Skill = Math.Clamp(saved.Skill, 0, BotCatalog.Skills.Count - 1) };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
         return new Settings();
@@ -188,7 +188,7 @@ internal static class Program
           --public           public matches instead of a passcode lobby: fill the places people leave free
           --server URL       address of the server (default http://127.0.0.1:6080; the questions suggest the last one used)
           --bots N           how many bots join, 1-{BotCatalog.MaxBots} (default 1). The game's lobby holds 6 players.
-          --skill 0-3        easy, normal, hard, expert (default 1)
+          --skill 0-4        easy, normal, hard, expert, nightmare (default 1)
           --characters LIST  survivors to pick from at random: names (Jill,Chris), "tested" (default: the ones the
                              bots are tested with) or "all"
           --api-key KEY      API key, when the server has one

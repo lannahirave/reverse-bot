@@ -134,6 +134,34 @@ internal static class ConnectionCheck
         jill.Magazine(false, false, -1, 30_100);
         jill.Tick(34_000);
         expect(rounds < 29 && jill.Rounds > rounds, $"a shot taken back does not break off the rifle's reload ({rounds}, then {jill.Rounds})");
+        Hands Emptied(string who, bool sidearm, int shots)
+        {
+            var hands = Fresh(who);
+            if (sidearm) hands.Draw(true, 5_000);
+            for (var i = 0; i < shots; i++) Shot(hands, 10_000 + i * 2000);
+            return hands;
+        }
+        foreach (var (who, sidearm, thrown, full) in new[] { ("Claire", true, false, true), ("Claire", true, true, false), ("Claire", false, false, false), ("Jill", true, false, false) })
+        {
+            var hands = Emptied(who, sidearm, 4);
+            var (left, magazine) = (hands.Rounds, hands.Rounds + 4);
+            hands.Dodge(40_000, 0);
+            hands.Tick(40_300);
+            if (thrown) hands.Drop(40_300);
+            hands.Tick(40_700);
+            var during = hands.Rounds;
+            hands.Tick(40_760);
+            expect(during == left && hands.Rounds == (full ? magazine : left), $"{who}{(sidearm ? ", pistol" : "")}{(thrown ? ", thrown" : "")}: {left} rounds before a dodge, {during} in it, {hands.Rounds} after it");
+        }
+        var claire = Emptied("Claire", true, 9);
+        claire.Dodge(40_000, 0);
+        claire.Tick(40_300);
+        claire.Magazine(true, false, 9, 40_500);
+        claire.Tick(40_760);
+        expect(claire.Rounds == 9, $"the host says first that it is loaded ({claire.Rounds})");
+        claire.Magazine(true, false, -9, 41_500);
+        claire.Tick(41_520);
+        expect(claire.Rounds == 0, $"the host does not know about it ({claire.Rounds})");
     }
 
     private static ushort LastSequence(List<byte[]> bodies, byte kind)

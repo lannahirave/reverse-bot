@@ -75,7 +75,7 @@ internal sealed class Brain
         hands.Reset(self.Prefab, time);
         human.Reset();
         decision.Reset();
-        maxHealth = self.Creature ? 500 : self.MaxHealth;
+        maxHealth = self.Creature ? 500 : Survivor.Of(self.Prefab).FullHealth;
         (spawnedAt, lastCommand, health, alarm, stunnedUntil) = (-1, 0, maxHealth, false, 0);
         if (!self.Creature) capsules = 0;
     }

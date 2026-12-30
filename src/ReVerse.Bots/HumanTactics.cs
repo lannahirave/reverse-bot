@@ -172,9 +172,10 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     private void ChooseGun(Choice choice, long now)
     {
         var glock = hands.Who.Name is "Night Howl" or "Tundra" || hands.Who.Name == "Canine" && !skill.Spray;
-        if (glock && !hands.SidearmFails)
+        var revolver = hands.Who.Name == "Claire";
+        if ((glock || revolver) && !hands.SidearmFails)
         {
-            var small = !skill.Spray || choice.Contact is not { Creature: true };
+            var small = (revolver ? skill.Spray : !skill.Spray) || choice.Contact is not { Creature: true };
             if (now - choseAt >= 5000 && small != pistol) (pistol, choseAt) = (small, now);
             return;
         }
@@ -184,7 +185,6 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         var distance = (c.Place - motor.Position).Flat;
         bool? wanted = hands.Who.Name switch
         {
-            "Claire" => !c.Creature && (!skill.Spray || distance > 10),
             "Leon" => distance > (pistol ? 6 : 9),
             _ => null
         };
@@ -301,6 +301,8 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         if ((hurt && !hands.Stance || rushed) && hands.CanDodge(now) && random.NextSingle() < (hurt ? skill.Dodge : skill.Dodge * seconds * 5) && TryDodge(now, c))
             return Dodge(now, c, seconds);
 
+        if (skill.Spray && hands.DodgeLoads && hands.Rounds == 0 && hands.CanDodge(now) && TryDodge(now, c)) return Dodge(now, c, seconds);
+
         if (hands.Rounds == 0 || shielded && hands.Rounds < hands.Full * 0.7f && c.Actor.ProtectedUntil - now > 1500) hands.Reload(now);
         var ready = !hands.Reloading(now) && !shielded;
         var close = c.Creature ? hands.CanDodge(now) ? 1.2f : 3.5f : Math.Min(2.5f, hands.Gun.Ideal * 0.4f);
@@ -314,10 +316,16 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         var shot = skill.Sharp && c.Visible && ready && hands.Rounds > 0 && !hands.Busy(now);
         if (running && !shot && spot is not null && wish.Flat > 0.01f) return new(wish, JogSpeed, false, c);
         var canShoot = c.Visible && !shielded && now - c.Since > skill.Reaction;
-        var off = MathF.Abs(Angle.Wrap((Aim.Expected(c) - motor.Position).Heading - aim.Look));
         var allowed = Math.Clamp(0.45f / Math.Max(distance, 1), 0.025f, 0.2f) * (hands.Trigger == Trigger.Attack ? 1.8f : 1);
-        if (canShoot && off < allowed && hands.Shoot(now) && !hands.Spray && !hands.Dart && !skill.Sharp && random.Next(6) == 0) hands.Pause(now + random.Next(500, 1100));
+        if (canShoot && On(c, allowed) && hands.Shoot(now) && !hands.Spray && !hands.Dart && !skill.Sharp && random.Next(6) == 0) hands.Pause(now + random.Next(500, 1100));
         return new(wish, AimSpeed, true, c);
+    }
+
+    private bool On(Contact c, float allowed)
+    {
+        var line = Aim.Expected(c) - motor.Position;
+        if (skill.Ruthless && !c.Creature) allowed = (c.Head ? 0.1f : 0.2f) / Math.Max(line.Flat, 1);
+        return MathF.Abs(Angle.Wrap(line.Heading - aim.Look)) < allowed;
     }
 
     private bool Arrived(Vec3 place) => (place - motor.Position).Flat < 0.4f || motor.Arrived;
@@ -340,7 +348,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     private void Stand(Contact c, long now)
     {
         running = false;
-        nextSpot = now + random.Next(900, 2200);
+        nextSpot = now + (skill.Ruthless ? random.Next(400, 900) : random.Next(900, 2200));
         var ideal = c.Creature ? Math.Clamp(hands.Gun.Ideal + 1, 7, 14) : hands.Gun.Ideal + (hands.Spray && hands.Gun.Automatic ? 2 : 0);
         if (temper == Temper.Aggressive) ideal -= 3;
         if (temper == Temper.Careful) ideal += hands.Gun.Ideal < 6 ? 1 : 3;
@@ -356,7 +364,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             var line = c.Place - p;
             if (!Perception.CanSee(motor.Map, p, c.Place)) return -100;
             var score = -MathF.Abs(line.Flat - ideal) * 1.6f - way * 1.2f;
-            if ((p - here).Flat < 0.8f) score -= 6;
+            if ((p - here).Flat < 0.8f) score -= skill.Ruthless ? 15 : 6;
             var side = Vec3.Along(line.Heading + MathF.PI / 2) * 1.3f;
             if (!Perception.CanSee(motor.Map, p + side, c.Place) || !Perception.CanSee(motor.Map, p + side * -1, c.Place)) score += 9;
             if (now < anchorUntil) score -= Math.Max(0, (p - anchor).Flat - leash) * 3;
@@ -383,7 +391,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         if (wish.Flat < 0.01f || !c.Creature && ready)
         {
             if (ready && c.Visible && now - c.Since > skill.Reaction
-                && MathF.Abs(Angle.Wrap((c.Place - motor.Position).Heading - aim.Look)) < 0.25f) hands.Shoot(now);
+                && On(c, 0.25f)) hands.Shoot(now);
             return new(wish, AimSpeed, ready, c);
         }
         return new(wish, JogSpeed, false, c);
@@ -470,7 +478,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     private Order Patrol(long now, float seconds)
     {
         State = "searching";
-        if (perception.Hunch(now, motor.Position) is { } hunch) (patrol, patrolling) = (hunch, true);
+        if (perception.Hunch(now, motor.Position, skill.Quiet) is { } hunch) (patrol, patrolling) = (hunch, true);
         if (hands.Rounds < hands.Full / 2) hands.Reload(now);
         if (motor.Map is null) return default;
         if (!patrolling || motor.Arrived || motor.GaveUp(patrol, now))

@@ -26,6 +26,7 @@ internal sealed class Arena
 
         public required Brain Brain { get; set; }
         public int Guard;
+        public bool RollLoads;
         public int Life, Rounds, Carried, Capsules, Kills, Deaths, Shots, Hits, Empty, Dodges, Pistol;
         public bool Sidearm;
         public long DrawnAt;
@@ -182,9 +183,9 @@ internal sealed class Arena
         var name = creature ? Forms[m.Capsules] is var f ? f[random.Next(f.Length)] : "" : m.Who.Prefab[0];
         m.Form = creature ? Form.Of(name) : null;
         m.Life++;
-        (m.Full, m.Energy) = (m.Form?.Health ?? 500, 100);
+        (m.Full, m.Energy) = (m.Form?.Health ?? m.Who.FullHealth, 100);
         (m.Stamina, m.StaminaAt) = (m.Who.Stamina, now);
-        (m.SkillAt[0], m.SkillAt[1]) = (now + m.Who.First.Cooldown * 500L, now + m.Who.Second.Cooldown * 500L);
+        (m.SkillAt[0], m.SkillAt[1]) = (now + m.Who.Recharge(0) / 2, now + m.Who.Recharge(1) / 2);
         m.Left = m.Full;
         (m.Pistol, m.Sidearm, m.DrawnAt) = (m.Who.Sidearm.Magazine, false, now - 5000);
         (m.AttackAt, m.KeyUntil, m.EnergyAt, m.Trigger) = (-1, 0, now, Trigger.None);
@@ -193,7 +194,7 @@ internal sealed class Arena
         (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0);
         (m.Doing, m.StunnedUntil, m.ReadyAt) = (null, 0, 0);
         (m.Dual, m.Changed, m.DualAt, m.PairLoadAt) = (false, true, -100000, -1);
-        (m.AimedUntil, m.HookUntil, m.DecoyAt) = (0, 0, -1);
+        (m.AimedUntil, m.HookUntil, m.DecoyAt, m.RollLoads) = (0, 0, -1, false);
         (m.Skills, m.Shell, m.StanceAt, m.Darts, m.DartHits, m.RunUntil) = (0, 0, -1, 0, 0, 0);
         if (!creature) m.Capsules = 0;
         (m.BornAt, m.WalkSince, m.StillSince, m.SentAt, m.Last, m.Still) = (now, now, now, now, place, place);
@@ -277,6 +278,7 @@ internal sealed class Arena
             (m.Sidearm, m.DrawnAt, m.ReloadAt) = (!m.Sidearm, now, -1);
             m.Count(m.Sidearm ? "pistol drawn" : "rifle drawn");
         }
+        if (m.RollLoads && now >= m.RollAt + 600) { if (m.Sidearm) { m.Pistol = m.Who.Sidearm.Magazine; m.Count("loaded by a dodge"); } m.RollLoads = false; }
         if (m.Sidearm && m.ReloadAt >= 0 && now >= m.ReloadAt) (m.Pistol, m.ReloadAt) = (m.Who.Sidearm.Magazine, -1);
         if (m.ReloadAt >= 0 && now >= m.ReloadAt)
         {
@@ -292,7 +294,7 @@ internal sealed class Arena
             if (c.Trigger == Trigger.Attack)
             {
                 if (m.Trigger == Trigger.Attack && !((Skill.Level(m.Level).Spray || m.Who.Name == "Lobo") && (m.Dual || !m.Sidearm))) Fault("automatic fire", m, $"skill {m.Level}");
-                if (now - m.AttackAt < (m.Dual ? 145 : m.StanceAt >= 0 ? 60 : 80)) Fault("fires too fast", m, $"{now - m.AttackAt} ms");
+                if (now - m.AttackAt < (m.Dual ? 145 : m.StanceAt >= 0 ? 60 : m.Sidearm ? 145 : 80)) Fault("fires too fast", m, $"{now - m.AttackAt} ms");
                 m.AttackAt = now;
             }
             m.Trigger = c.Trigger;
@@ -318,7 +320,7 @@ internal sealed class Arena
                 var side = MathF.Abs(Angle.Wrap(c.MoveHeading - m.Faced)) / (MathF.PI / 2) % 1;
                 (m.RollAt, m.RollFrom, m.RollBody, m.RollLength) = (now, m.Before, m.Faced, 5.28f * MathF.Sqrt((1 - side) * (1 - side) + side * side));
             }
-            if (c.Trigger == Trigger.Dodge) { m.Dodges++; m.DecoyAt = -1; (m.SafeUntil, m.ReloadAt, m.PairLoadAt) = (now + 450, -1, -1); }
+            if (c.Trigger == Trigger.Dodge) { m.Dodges++; m.DecoyAt = -1; (m.SafeUntil, m.ReloadAt, m.PairLoadAt) = (now + 450, -1, -1); m.RollLoads = m.Who.Name == "Claire" && m.Sidearm; }
             if (c.Trigger == Trigger.Attack && (int)(c.Spread >> 12 & 15) != m.Fire)
             {
                 m.Fire = (int)(c.Spread >> 12 & 15);
@@ -394,6 +396,12 @@ internal sealed class Arena
         else if (m.Sidearm) { m.Pistol--; m.Count("pistol shots"); } else m.Rounds--;
         if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
         var ray = (c.Aim - c.Eye) * (1 / Math.Max(0.01f, (c.Aim - c.Eye).Length));
+        if (Skill.Level(m.Level).Ruthless && m.Brain.State is ("fighting" or "breaking away") && m.Brain.Goal.Contact is { Creature: false, Visible: true } foe)
+        {
+            var off = Off(Aim.Expected(foe) + new Vec3(0, foe.Head ? Perception.HeadHeight - Perception.ChestHeight : 0, 0) - c.Eye, ray);
+            m.Count(foe.Head ? "shots at heads" : "shots at bodies");
+            if (off > (foe.Head ? 0.13f : 0.25f)) Fault("does not aim at the head", m, $"{off:0.00} m off at {(foe.Place - m.Last).Flat:0.0} m, {m.Brain.State}");
+        }
         var reach = 60f;
         var body = Target(m, c.Eye, ray, 60);
         if (body is not null) reach = (body.Last - m.Last).Flat;
@@ -416,9 +424,13 @@ internal sealed class Arena
         {
             m.Hits++;
             if (m.Darts > 0 && ++m.DartHits == 2) m.Count("both darts hit"); else if (m.Darts > 0) m.Count("first dart hits");
-            Damage(m, victim, m.Darts > 0 ? m.DartHits == 2 ? 800 : 0 : m.Dual || m.Sidearm ? 45 : 24, false);
+            var head = victim.Form is null && Off(victim.Last + new Vec3(0, Perception.HeadHeight, 0) - c.Eye, ray) < 0.17f;
+            if (victim.Form is null) m.Count(head ? "head hits" : "body hits");
+            Damage(m, victim, m.Darts > 0 ? m.DartHits == 2 ? 800 : 0 : (m.Dual || m.Sidearm ? 45 : 24) * (head ? 3 : 2) / 2, false);
         }
     }
+
+    private static float Off(Vec3 line, Vec3 ray) => (line - ray * (line.X * ray.X + line.Y * ray.Y + line.Z * ray.Z)).Length;
 
     private void Watch(Member m, UserCommand c)
     {
@@ -446,7 +458,7 @@ internal sealed class Arena
             if (s.Kind == SkillKind.Dart) Darts(m, c, was, bits);
             if (s.Kind is SkillKind.Cloak or SkillKind.Stance && (bits & 1) != (was & 1))
             {
-                if ((bits & 1) == 0) { m.SkillAt[slot] = now + s.Cooldown * 1000L; if (s.Kind == SkillKind.Stance) m.StanceAt = -1; continue; }
+                if ((bits & 1) == 0) { m.SkillAt[slot] = now + m.Who.Recharge(slot); if (s.Kind == SkillKind.Stance) m.StanceAt = -1; continue; }
                 if (now < m.SkillAt[slot] - 20) Fault("uses a skill during its cooldown", m, $"{s.Name}, {m.SkillAt[slot] - now} ms early");
                 m.Count(s.Name);
                 if (s.Kind == SkillKind.Stance) (m.StanceAt, m.ReloadAt) = (now, -1);
@@ -484,7 +496,7 @@ internal sealed class Arena
         if (step == m.Darts) { if (step is 2 or 4 && c.Trigger == Trigger.Attack && rounds != 0) Fault("a round left during a dart's shot", m, $"{c.WeaponSync:x8}"); return; }
         if (step < 0 || step is > 0 and < 5 && step != m.Darts + (step == 4 ? 2 : 1)) Fault("darts out of order", m, $"{m.Darts} -> {step}, {was:x} -> {bits:x}");
         if (step == 1) (m.DartHits, m.LoadKeys, m.DartAt) = (0, 0, now);
-        if (step == 5 || step == 0 && m.Darts != 5) m.SkillAt[0] = now + m.Who.First.Cooldown * 1000L;
+        if (step == 5 || step == 0 && m.Darts != 5) m.SkillAt[0] = now + m.Who.Recharge(0);
         m.Darts = step;
         if (step == 0) m.Loading = false;
     }
@@ -527,7 +539,7 @@ internal sealed class Arena
             m.Count("dual wield");
             return;
         }
-        (m.Dual, m.DualAt, m.SkillAt[0], m.SkillAt[1]) = (false, now, m.Who.First.Kind == SkillKind.Dual ? now + 12000 : m.SkillAt[0], m.Who.Second.Kind == SkillKind.Dual ? now + 12000 : m.SkillAt[1]);
+        (m.Dual, m.DualAt, m.SkillAt[0], m.SkillAt[1]) = (false, now, m.Who.First.Kind == SkillKind.Dual ? now + m.Who.Recharge(0) : m.SkillAt[0], m.Who.Second.Kind == SkillKind.Dual ? now + m.Who.Recharge(1) : m.SkillAt[1]);
         m.DrawnAt = now - 500;
     }
 
@@ -607,7 +619,7 @@ internal sealed class Arena
         var s = slot == 0 ? m.Who.First : m.Who.Second;
         if (Survivor.Bit(slot, s) != c.Trigger) { Fault("wrong skill bit", m, $"{c.Trigger} for {s.Name}"); return; }
         if (now < m.SkillAt[slot] - 20) Fault("uses a skill during its cooldown", m, $"{s.Name}, {m.SkillAt[slot] - now} ms early");
-        m.SkillAt[slot] = now + s.Cooldown * 1000L;
+        m.SkillAt[slot] = now + m.Who.Recharge(slot);
         m.Count(s.Name);
         var known = s.Name switch
         {
@@ -687,10 +699,11 @@ internal sealed class Arena
     private void Throw(Member m)
     {
         m.Last += new Vec3(random.NextSingle() - 0.5f, 0, random.NextSingle() - 0.5f);
-        (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.KeyUntil, m.AimedUntil, m.HookUntil) = (0, now, now, now, 0, 0, 0);
+        (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.KeyUntil, m.AimedUntil, m.HookUntil, m.RollLoads) = (0, now, now, now, 0, 0, 0, false);
         m.Action++;
         var heavy = random.Next(4) == 0;
         if (m.Form is not null) m.StillSince = m.StunnedUntil = Math.Max(m.StunnedUntil, now + (heavy ? 1800 : 550));
+        else m.StillSince = now;
         (m.Doing, m.ReadyAt) = (null, 0);
         m.Throw(m.Last, heavy);
     }

@@ -102,7 +102,7 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
             var distance = (place - position).Flat + MathF.Abs(place.Y - position.Y) * 2;
             if (spot == Current.Spot) distance -= Margin;
             if (distance > skill.Items || motor.GaveUp(place, now)) continue;
-            var eager = temper == Temper.Collector ? 15 : 0;
+            var eager = (temper == Temper.Collector ? 15 : 0) + (skill.Ruthless ? 15 : 0);
             switch (kind)
             {
                 case Item.Herb when self.Health < 0.8f:

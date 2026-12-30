@@ -11,7 +11,7 @@ internal sealed class GameSession : IWorld
         DataCheck = 0x391c5c75, Damage = 0xb9ad9f50, FinalState = 0xf67ef985, ResultState = 0x56ca99c3;
     private const uint ItemManager = 0x87f9b06b, ItemChanged = 0x0757b96e, ItemTaken = 0xa2149808, ItemFull = 0x186e10ad,
         SkillStart = 0xf3665dce, OwnDamage = 0x5ce3f41b, AdjustAmmo = 0xee4b8724, ItemCount = 0xf98c2599, Reaction = 0xe86c23b5;
-    private const long CreatureGuard = 229, HealGuard = 32, HealState = 0x292242cf;
+    private const long CreatureGuard = (long)Coin.CreatureShield, HealGuard = (long)Coin.FirstAidShield, HealState = 0x292242cf;
     private readonly Dictionary<(long Slot, long Tag), int> addOns = [];
     private readonly Dictionary<uint, long> healedAt = [];
     private const long VirusCapsule = 349, GreenHerb = 2, RifleAmmo = 0x1000002, AmmoBox = 0x1000032;
@@ -578,8 +578,8 @@ internal sealed class GameSession : IWorld
             case 1: hostLoaded = true; break;
             case 3:
                 phaseThreeAt = now;
-                After(180, () => Rpc(Session, Abilities, index, new[] { (171, 1, 1), (170, 3, 1), (1, 3, 1), (175, 3, 1), (223, 3, 1), (230, 3, 1), (226, 3, 1) }
-                    .Select((a, i) => (object?)new object?[] { Ability, a.Item1, a.Item2, a.Item3, i }).ToArray()));
+                After(180, () => Rpc(Session, Abilities, index,
+                    Who.Coins.Select((c, i) => (object?)new object?[] { Ability, (int)c.Kind, c.Level, 1, i }).ToArray()));
                 break;
             case 4:
                 After(190, () => Progress(4));

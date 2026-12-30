@@ -217,7 +217,7 @@ internal sealed class BotMember(BotLobby lobby, Bot bot, Action<string> log, Can
                 var title = $"{who.Name} bot {bot.Number}";
                 log($"entering the match as member {own}, playing {who.Name} as \"{title}\"");
                 game = new GameSession(selfNonce, link.RemoteNonce, (byte)own, title, accountId, data => link.SendPeerData(data), log, who, lobby.Public);
-                if (bot.Skill == BotSkill.Expert) FineTimer.Start();
+                if (bot.Skill >= BotSkill.Expert) FineTimer.Start();
                 brain = new Brain(game, maps, (int)bot.Skill, Environment.TickCount ^ own, log);
                 link.PeerData += (_, data) =>
                 {
@@ -253,7 +253,7 @@ internal sealed class BotMember(BotLobby lobby, Bot bot, Action<string> log, Can
         };
         while (!stop.IsCancellationRequested)
         {
-            if (!signaling.Poll(brain is not null && bot.Skill == BotSkill.Expert ? brain.Rest(clock.ElapsedMilliseconds) : 8))
+            if (!signaling.Poll(brain is not null && bot.Skill >= BotSkill.Expert ? brain.Rest(clock.ElapsedMilliseconds) : 8))
             {
                 log(game is { Ended: true } ? "match over, connection closed" : "the server closed the connection");
                 return game is { Ended: true } ? BotProblem.HostLeft : BotProblem.ConnectionLost;

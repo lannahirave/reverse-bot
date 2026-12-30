@@ -11,7 +11,7 @@ public static class BotCatalog
 
 public sealed record BotCharacter(string Id, string Name, bool Tested);
 
-public enum BotSkill { Easy, Normal, Hard, Expert }
+public enum BotSkill { Easy, Normal, Hard, Expert, Nightmare }
 
 public enum BotState
 {
