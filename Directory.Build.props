@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>ReVerse.Bots</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <PathMap>$(MSBuildThisFileDirectory)=/</PathMap>
   </PropertyGroup>
 </Project>

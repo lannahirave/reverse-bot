@@ -2,7 +2,7 @@ namespace ReVerse.Bots;
 
 internal sealed class Brain
 {
-    private const int HerbHealth = 200, AmmoBox = 40, StunTime = 550, HeavyStunTime = 1800;
+    private const int HerbHealth = 200, AmmoBox = 40;
 
     private readonly IWorld world;
     private readonly NavMap[] maps;
@@ -16,18 +16,21 @@ internal sealed class Brain
     private readonly HumanTactics human;
     private readonly CreatureTactics creature;
 
-    private long time, spawnedAt = -1, lastCommand, stunnedUntil;
-    private float facing, health, maxHealth = 500;
+    private long time, spawnedAt = -1, lastCommand, stunnedUntil, risesAt, coughsUntil;
+    private float facing, health, maxHealth = 500, keen;
     private int capsules;
     private readonly int interval;
+    private readonly Random random;
+    private readonly bool ruthless;
     private bool alarm, waiting, mapKnown;
 
-    public Brain(IWorld world, NavMap[] maps, int skillLevel, int seed, Action<string> log)
+    public Brain(IWorld world, NavMap[] maps, int skillLevel, int seed, Action<string> log, Skill? tried = null)
     {
         (this.world, this.maps, this.log) = (world, maps, log);
-        var skill = Skill.Level(skillLevel);
+        var skill = tried ?? Skill.Level(skillLevel);
         interval = skill.Step;
-        var random = new Random(seed);
+        random = new Random(seed);
+        ruthless = skill.Ruthless;
         Temper = (Temper)random.Next(4);
         perception = new(world, skill, random);
         decision = new(world, perception, skill, Temper);
@@ -46,6 +49,7 @@ internal sealed class Brain
         world.Refused += Refused;
         world.Armed += Armed;
         world.Staggered += Staggered;
+        world.Struck += Struck;
         world.MatchOver += MatchOver;
     }
 
@@ -76,7 +80,8 @@ internal sealed class Brain
         human.Reset();
         decision.Reset();
         maxHealth = self.Creature ? 500 : Survivor.Of(self.Prefab).FullHealth;
-        (spawnedAt, lastCommand, health, alarm, stunnedUntil) = (-1, 0, maxHealth, false, 0);
+        (spawnedAt, lastCommand, health, alarm, stunnedUntil, risesAt, coughsUntil) = (-1, 0, maxHealth, false, 0, 0, 0);
+        if (ruthless) keen = random.Next(13);
         if (!self.Creature) capsules = 0;
     }
 
@@ -85,12 +90,14 @@ internal sealed class Brain
         (mapKnown, capsules) = (false, 0);
         motor.Place(null, motor.Position);
         herbs.Clear();
+        perception.Forget();
     }
 
     private void Hit(int attacker, int victim, int damage)
     {
         perception.Hit(time, attacker, victim, motor.Position);
         if (attacker == world.OwnSlot && victim != attacker) { hands.Landed(); creature.Landed(victim, damage, time); }
+        else if (damage > 0) creature.Stolen(victim);
         if (victim != world.OwnSlot) return;
         if (world.Own is { } self && self.Protected(time)) damage = 0;
         health -= damage;
@@ -138,13 +145,26 @@ internal sealed class Brain
             motor.GiveUp(map.Items.Where(i => i.Kind == item).MinBy(i => (i.Position - motor.Position).Length).Position, time + 15000);
     }
 
-    private void Staggered(Vec3 place, bool heavy)
+    private void Struck(Stun stun)
+    {
+        if (world.Own is not { Creature: false }) return;
+        if (stun.Walks) coughsUntil = Math.Max(coughsUntil, time + stun.Time);
+        else
+        {
+            hands.Drop(time);
+            motor.Halt();
+            (stunnedUntil, risesAt) = (Math.Max(stunnedUntil, time + stun.Time), Math.Max(risesAt, time + stun.Roll));
+        }
+        hands.Hold(Math.Max(stunnedUntil, coughsUntil));
+    }
+
+    private void Staggered(Vec3 place, int milliseconds)
     {
         if ((place - motor.Position).Flat is > 0.3f and < 6) motor.Correct(place);
         if (world.Own is { Creature: true }) motor.Halt();
         creature.Interrupt();
         hands.Drop(time);
-        stunnedUntil = Math.Max(stunnedUntil, time + (heavy ? HeavyStunTime : StunTime));
+        stunnedUntil = Math.Max(stunnedUntil, time + milliseconds);
     }
 
     public UserCommand? Think(long now)
@@ -167,6 +187,12 @@ internal sealed class Brain
 
         hands.Tick(now);
         hands.Body = facing;
+        if (human.HealsAt >= 0) self.ProtectedUntil = Math.Max(self.ProtectedUntil, human.HealsAt - HumanTactics.HealTime + Survivor.Of(self.Prefab).HealGuard);
+        if (human.HealsAt >= 0 && now >= human.HealsAt)
+        {
+            health = Math.Min(maxHealth, health + maxHealth / 5);
+            human.HealsAt = -1;
+        }
         var order = default(Order);
         if (world.Fighting && self.Alive && !first)
         {
@@ -177,13 +203,18 @@ internal sealed class Brain
                 human.Health = share;
                 if (decision.Update(now, motor.Position, new(self.Creature, share,
                     hands.Dual || hands.Stance || hands.HeavyOut || human.Pistol ? hands.Full : hands.RifleRounds,
-                    hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000, hands.Heavy is not null), motor, alarm))
+                    hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000, hands.Heavy is not null,
+                    keen * Math.Clamp(1 - (now - spawnedAt) / 15000f, 0, 1)), motor, alarm))
                     if (self.Creature) creature.Switch(); else human.Switch();
                 alarm = false;
             }
-            if (now < stunnedUntil) gait.Walk(false, now, 1);
+            if (now < stunnedUntil && self.Creature) gait.Walk(false, now, 1);
+            else if (now < stunnedUntil)
+            {
+                if (now >= risesAt && human.Rise(now, seconds) is { } roll) { order = roll; stunnedUntil = now; hands.Hold(coughsUntil); }
+            }
             else order = self.Creature ? creature.Run(decision.Current, now, seconds, ref facing) : human.Run(decision.Current, now, seconds);
-            State = self.Creature ? creature.State : human.State;
+            State = now < stunnedUntil ? "stunned" : self.Creature ? creature.State : human.State;
         }
         else
         {

@@ -2,9 +2,15 @@ using System.Diagnostics;
 
 namespace ReVerse.Bots;
 
-internal sealed class Arena
+internal sealed partial class Arena
 {
     private const int Tick = 16;
+
+    private sealed class Shape
+    {
+        public int Lives, Kills, Points;
+        public long Time, Damage, Open, Loading, Skill, Fired;
+    }
 
     private sealed class Member(Arena arena, int slot) : IWorld
     {
@@ -15,6 +21,7 @@ internal sealed class Arena
         public bool Ended => false;
         public IReadOnlyDictionary<int, int> Items => arena.items;
         public IReadOnlyList<Mine> Mines => arena.mines;
+        public Scoreboard Board => arena.board;
         public event Action<Actor>? Spawned;
         public event Action<int, int, int>? Hit;
         public event Action<Item>? Received, Refused;
@@ -22,15 +29,27 @@ internal sealed class Arena
         public event Action<int>? Health;
         public event Action<bool, bool, int>? Magazine;
         public event Action<int>? Reserve;
-        public event Action<Vec3, bool>? Staggered;
+        public event Action<Vec3, int>? Staggered;
+        public event Action<Stun>? Struck;
         public event Action? MatchOver { add { } remove { } }
 
         public required Brain Brain { get; set; }
+        public bool Measured;
+        public bool Tried;
+        public Points Won;
+        public readonly Shape[] Shapes = [new(), new(), new()];
+        public Shape Now => Shapes[Form is null ? 0 : Form.Rank == 1 ? 1 : 2];
+        public readonly Dictionary<string, Shape> Plays = [];
+        public Shape? Play => Form is not null ? null : Plays.TryGetValue(Who.Name, out var play) ? play : Plays[Who.Name] = new();
+        public int Lost, BestStreak, Choices, Valued;
         public int Guard;
         public bool RollLoads;
-        public Heavy? Heavy;
+        public Heavy? Heavy, Spare;
+        public readonly List<int> Waited = [];
         public long HeavyAt = -1;
-        public long ReplacedAt = -100000;
+        public Actor? Foe;
+        public long FoeAt, FoeSeen;
+        public readonly Dictionary<int, long> Shelves = [];
         public Member? Awaited;
         public long AwaitedAt;
         public bool Ready;
@@ -47,6 +66,7 @@ internal sealed class Arena
         public Vec3 Before;
         public float Faced, RollSum, RollShort = 99, RollMost;
         public int Rolls;
+        public int[] Walls = [];
         public int Level;
         public long SawAt = -1, BlankAt;
         public readonly List<int> First = [];
@@ -72,6 +92,10 @@ internal sealed class Arena
         public int Blow;
         public bool Jogged;
         public long StunnedUntil, ReadyAt;
+        public long StunnedAt, RiseAt, CoughUntil;
+        public float Looking, Pace;
+        public long DazedUntil;
+        public bool Tough => Form is null && (Who.First.Kind == SkillKind.Armor && (Skills & 1) != 0 || Who.Second.Kind == SkillKind.Armor && (Skills & 0x10) != 0);
         public long ThrownAt = -10000, SpawnAt, BornAt, SafeUntil, BusyUntil, ReloadAt = -1, WalkSince, StillSince, SentAt;
         public ushort Word;
         public byte TriggerId;
@@ -86,32 +110,36 @@ internal sealed class Arena
         public void Spawn(Actor actor) { Own = actor; Spawned?.Invoke(actor); }
         public void Tell(int attacker, int victim, int damage) => Hit?.Invoke(attacker, victim, damage);
         public void Take(Item item) { Count(item.ToString()); Received?.Invoke(item); }
-        public void Arm(Heavy? heavy) { Heavy = heavy; Count("super weapons"); Armed?.Invoke(heavy?.Type ?? 0x7202); }
+        public void Arm(Heavy? heavy) { if (Heavy is null) Heavy = heavy; else { Spare = heavy; Count("second super weapons"); } Count("super weapons"); Armed?.Invoke(heavy?.Type ?? 0x7202); }
         public void Refuse(Item item) => Refused?.Invoke(item);
         public void Tell(int health) => Health?.Invoke(health);
         public void Correct() => Magazine?.Invoke(Sidearm, true, Sidearm ? Pistol : Rounds);
         public void TakeBack(int rounds) => Magazine?.Invoke(Sidearm, false, -rounds);
         public void Carry(int rounds) => Reserve?.Invoke(rounds);
-        public void Throw(Vec3 place, bool heavy) => Staggered?.Invoke(place, heavy);
+        public void Throw(Vec3 place, int time) => Staggered?.Invoke(place, time);
+        public void Strike(Stun stun) => Struck?.Invoke(stun);
     }
 
     private readonly NavMap map;
     private readonly Member[] members;
     private readonly Random random;
     private readonly Dictionary<int, int> items = [];
-    private readonly Dictionary<int, long> refill = [];
+    private readonly Supply supply;
     private readonly Dictionary<int, Member> fakes = [];
     private readonly List<(long At, Action Run)> timers = [];
     private readonly List<Mine> mines = [];
     private readonly Dictionary<Mine, (Vec3 Place, long At)> laid = [];
     private readonly Dictionary<string, (int Count, string Example)> faults = [];
-    private readonly TextWriter output;
+    private readonly Scoreboard board = new();
     private readonly bool verbose;
+    private readonly TextWriter output;
     private long now;
 
     private readonly Survivor[] characters;
+    public static bool Humans { get; set; }
+    public static Survivor? Focus { get; set; }
 
-    public Arena(NavMap map, int skill, int bots, int seed, bool verbose, Survivor[]? characters, TextWriter output, int versus = -1)
+    public Arena(NavMap map, int skill, int bots, int seed, bool verbose, Survivor[]? characters, TextWriter output, int versus = -1, string? tried = null, int side = 1)
     {
         (this.map, this.verbose, this.output, random) = (map, verbose, output, new Random(seed));
         this.characters = characters ?? [Survivor.Jill];
@@ -119,14 +147,11 @@ internal sealed class Arena
         for (var i = 0; i < bots; i++)
         {
             var slot = i;
-            var member = members[i] = new Member(this, i) { Brain = null!, Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3, Level = versus >= 0 && i % 2 == 1 ? versus : skill };
-            member.Brain = new Brain(member, [map], member.Level, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); });
+            var member = members[i] = new Member(this, i) { Brain = null!, Walls = new int[bots + map.Items.Length], Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3, Level = versus >= 0 && i % 2 == side ? versus : skill, Measured = Focus is null || i % 4 < 2, Tried = tried is not null && i % (Focus is null ? 2 : 4) == side };
+            member.Brain = new Brain(member, [map], member.Level, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); }, member.Tried ? Changed(Skill.Level(member.Level), tried!.Split('|')[0]) : tried?.Split('|') is [_, var rest] ? Changed(Skill.Level(member.Level), rest) : null);
         }
-        for (var i = 0; i < map.Items.Length; i++) if (random.Next(5) < 2) items[i] = Content(i);
+        supply = new Supply(map.Name);
     }
-
-    private int Content(int spot) => map.Items[spot].Kind switch { Item.Virus => 1, Item.Herb => 3, Item.Ammo => 21, _ => Weapons[random.Next(Weapons.Length)] };
-    private static readonly int[] Weapons = [22, 23, 24, 25, 26, 27, 30];
 
     private void Fault(string what, Member m, string detail)
     {
@@ -136,6 +161,12 @@ internal sealed class Arena
     }
 
     public int Run(int seconds)
+    {
+        var (thinking, commands) = Play(seconds);
+        return Report(seconds, thinking, commands);
+    }
+
+    private (TimeSpan Thinking, long Commands) Play(int seconds)
     {
         foreach (var m in members) Spawn(m);
         var thinking = new Stopwatch();
@@ -161,7 +192,7 @@ internal sealed class Arena
                         m.Awaited = null;
                         if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] did not shoot at {awaited.OwnSlot}, whose protection ended 2 s ago {(m.Last - awaited.Last).Flat:0.0} m away: {m.Brain.State}, {m.Brain.Goal.Goal} {m.Brain.Goal.Contact?.Actor.Slot}, chosen before: {m.Ready}");
                     }
-            foreach (var (spot, at) in refill.ToArray()) if (at <= now) { refill.Remove(spot); items[spot] = Content(spot); }
+            supply.Update(now, members.Sum(m => m.Capsules), items, random);
             foreach (var m in members)
             {
                 if (m.Own is null && m.SpawnAt > 0 && now >= m.SpawnAt) Spawn(m);
@@ -170,6 +201,19 @@ internal sealed class Arena
                 thinking.Stop();
                 if (command is null || m.Own is null) continue;
                 if (!m.Own.Alive) { Dead(m, command); continue; }
+                m.Now.Time += now - m.SentAt;
+                if (m.Play is { } play)
+                {
+                    var passed = now - m.SentAt;
+                    play.Time += passed;
+                    if (members.Any(o => o != m && o.Own is { Alive: true } own && !own.Protected(now) && Seen(m, o)))
+                    {
+                        play.Open += passed;
+                        if (m.Brain.Hands.Reloading(now)) play.Loading += passed;
+                        else if (m.Brain.Hands.Busy(now)) play.Skill += passed;
+                        else if (now - m.AttackAt < 450) play.Fired += passed;
+                    }
+                }
                 commands++;
                 Check(m, command);
                 if (m.Own is { Alive: true }) Play(m, command);
@@ -177,21 +221,29 @@ internal sealed class Arena
                 (m.Before, m.Faced) = (command.Position, command.Facing);
             }
         }
-        output.WriteLine($"{map.Name}: {members.Length} bots, {seconds} s played, {commands} commands, {thinking.Elapsed.TotalMilliseconds * 1000 / Math.Max(1, commands):0} us each");
+        return (thinking.Elapsed, commands);
+    }
+
+    private int Report(int seconds, TimeSpan thinking, long commands)
+    {
+        output.WriteLine($"{map.Name}: {members.Length} bots, {seconds} s played, {commands} commands, {thinking.TotalMilliseconds * 1000 / Math.Max(1, commands):0} us each");
         foreach (var m in members)
         {
-            output.WriteLine($"  slot {m.OwnSlot} ({m.Brain.Temper}): {m.Kills} kills, {m.Deaths} deaths, {m.Shots} shots, {m.Hits} hits, {m.Dodges} dodges, {m.Brain.Motor.Stalls} replans, " +
+            output.WriteLine($"  slot {m.OwnSlot} ({m.Brain.Temper}): {board.Score(m.OwnSlot)} points, {m.Kills} kills, {m.Deaths} deaths, {m.Shots} shots, {m.Hits} hits, {m.Dodges} dodges, {m.Brain.Motor.Stalls} replans, " +
                 $"walked {m.Moved / 1000} m; " + string.Join(", ", m.Counts.OrderBy(c => c.Key).Select(c => $"{c.Key} {c.Value}")));
             var total = Math.Max(1, m.States.Values.Sum());
+            output.WriteLine($"      points: {m.Won.Base} kills, {m.Won.Revenge} revenge, {m.Won.Shutdown} ended streaks, {m.Won.Place} leaders, {m.Won.Grab} grabs, -{m.Lost} deaths; best streak {m.BestStreak}");
             output.WriteLine("      " + string.Join(", ", m.States.Where(s => s.Value * 100 / total > 0).OrderByDescending(s => s.Value).Select(s => $"{s.Key} {s.Value * 100 / total}%")));
         }
         if (members.Select(m => m.Level).Distinct().Count() > 1)
             foreach (var level in members.GroupBy(m => m.Level))
-                output.WriteLine($"  level {level.Key}: {level.Sum(m => m.Kills)} kills, {level.Sum(m => m.Deaths)} deaths");
+                output.WriteLine($"  level {level.Key}: {level.Average(m => board.Score(m.OwnSlot)):0} points on average, {level.Sum(m => m.Kills)} kills, {level.Sum(m => m.Deaths)} deaths");
         if (members.SelectMany(m => m.First).Order().ToArray() is { Length: > 0 } first)
             output.WriteLine($"  first shot: {first[first.Length / 2]} ms after an enemy came into the open (half of {first.Length}), the fastest tenth {first[first.Length / 10]} ms");
         if (members.SelectMany(m => m.Waits).Order().ToArray() is { Length: > 0 } waits)
             output.WriteLine($"  protection over in the open: {waits.Length} shot at, half of them within {waits[waits.Length / 2]} ms, nine in ten within {waits[waits.Length * 9 / 10]} ms; {members.Sum(m => m.Ignored)} not within 2 s");
+        if (members.SelectMany(m => m.Waited).Order().ToArray() is { Length: > 0 } waited)
+            output.WriteLine($"  super weapons fired {waited[waited.Length / 10]}, {waited[waited.Length / 2]}, {waited[waited.Length * 9 / 10]} ms after the enemy came into view (tenth, half, nine tenths of {waited.Length})");
         if (members.Sum(m => m.Rolls) is var rolls and > 0) output.WriteLine($"  dodges: {rolls} measured, {members.Sum(m => m.RollSum) / rolls:0.00} m on average, {members.Min(m => m.RollShort):0.00} to {members.Max(m => m.RollMost):0.00}");
         foreach (var (what, (count, example)) in faults) output.WriteLine($"  FAULT {what}: {count} times, first: {example}");
         var stalls = members.Sum(m => m.Brain.Motor.Stalls);
@@ -204,13 +256,15 @@ internal sealed class Arena
 
     private void Spawn(Member m)
     {
-        var creature = m.Life > 0 && m.Form is null;
+        var creature = m.Life > 0 && m.Form is null && !Humans;
         var place = map.Spawns.OrderByDescending(s => members.Where(o => o.Own is not null && o != m).Select(o => (o.Last - s).Flat).DefaultIfEmpty(99).Min() + random.NextSingle() * 25).First();
         if (creature && map.Nearest(m.Last, 0.9f, map.Nearest(map.Spawns[0])) is >= 0 and var grave) place = map.Center(grave);
-        if (!creature) m.Who = characters[random.Next(characters.Length)];
+        if (!creature) m.Who = Focus is not null && m.Measured ? Focus : characters[random.Next(characters.Length)];
         var name = creature ? Forms[m.Capsules] is var f ? f[random.Next(f.Length)] : "" : m.Who.Prefab[0];
         m.Form = creature ? Form.Of(name) : null;
         m.Life++;
+        m.Now.Lives++;
+        if (m.Play is { } play) play.Lives++;
         (m.Full, m.Energy) = (m.Form is { } form ? form.Health * 1.3f : m.Who.FullHealth, 100);
         (m.Stamina, m.StaminaAt) = (m.Who.Stamina, now);
         (m.SkillAt[0], m.SkillAt[1]) = (now + m.Who.Recharge(0) / 2, now + m.Who.Recharge(1) / 2);
@@ -220,10 +274,10 @@ internal sealed class Arena
         m.Action++;
         m.UsedAt.Clear();
         (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0);
-        (m.Doing, m.StunnedUntil, m.ReadyAt) = (null, 0, 0);
+        (m.Doing, m.StunnedUntil, m.ReadyAt, m.RiseAt, m.CoughUntil) = (null, 0, 0, 0, 0);
         (m.Dual, m.Changed, m.DualAt, m.PairLoadAt) = (false, true, -100000, -1);
-        (m.AimedUntil, m.HookUntil, m.DecoyAt, m.RollLoads) = (0, 0, -1, false);
-        (m.Heavy, m.HeavyAt) = (null, -1);
+        (m.AimedUntil, m.HookUntil, m.DecoyAt, m.RollLoads, m.DazedUntil) = (0, 0, -1, false, 0);
+        (m.Heavy, m.Spare, m.HeavyAt) = (null, null, -1);
         (m.Skills, m.Shell, m.StanceAt, m.Darts, m.DartHits, m.RunUntil) = (0, 0, -1, 0, 0, 0);
         if (!creature) m.Capsules = 0;
         (m.BornAt, m.WalkSince, m.StillSince, m.SentAt, m.Last, m.Still) = (now, now, now, now, place, place);
@@ -236,7 +290,7 @@ internal sealed class Arena
     private void Check(Member m, UserCommand c)
     {
         var seconds = Math.Max(1, now - m.SentAt) / 1000f;
-        var step = (c.Position - m.Last).Flat;
+        var step = (c.Position - m.Last).Flat; m.Looking = c.Look; m.Pace = step / seconds;
         if (now > m.BornAt && now - m.ThrownAt > 1500)
         {
             if (step > 11.5f * seconds + 0.03f) Fault("jump", m, $"{step:0.00} m in {seconds:0.000} s");
@@ -262,13 +316,13 @@ internal sealed class Arena
             if (word == 0 && (now > m.BusyUntil || now < m.StunnedUntil) && now - m.ThrownAt > 100 && step / seconds > 0.6f) Fault("slides without walking", m, $"{step / seconds:0.0} m/s");
         }
         m.Moved += (long)(step * 1000);
-        if (m.Own is { } own && now - own.MovedAt >= 33 && step >= 0)
+        if (m.Own is { } own && now - own.MovedAt >= 100 && step >= 0)
         {
             var elapsed = now - own.MovedAt;
             if ((c.Position - own.Position).Length > 0.002f)
             {
                 own.Velocity = elapsed < 1000 ? (c.Position - own.Position) * (1000f / elapsed) * 0.5f + own.Velocity * 0.5f : default;
-                (own.Position, own.MovedAt) = (c.Position, now);
+                own.Moved(c.Position, now);
             }
         }
         (m.Last, m.SentAt) = (c.Position, now);
@@ -292,10 +346,12 @@ internal sealed class Arena
 
     private void Play(Member m, UserCommand c)
     {
+        if (Skill.Level(m.Level).Ruthless) Keep(m);
         if (m.Form is { } form) { Creature(m, c, form); return; }
         var (pistolWord, rifleWord) = (0x100u | (uint)m.Who.Sidearm.Index, 0x200u | (uint)m.Who.Primary.Index);
         Dual(m, c);
         if (m.Dual) (pistolWord, rifleWord) = (0x20d, 0x20d);
+        Down(m, c);
         States(m, c);
         Watch(m, c);
         if (c.SkillVersion != 0 && (c.TriggerId == m.TriggerId || c.Trigger is not (Trigger.Skill1 or Trigger.Skill2))) Fault("a skill's version without its key", m, $"{c.Trigger} {c.SkillVersion}");
@@ -363,7 +419,7 @@ internal sealed class Arena
         {
             var there = map.Items[m.DecoySpot].Position;
             if ((c.Aim - there).Length > 0.05f || (c.Position - there).Length > 1.6f) Fault("does not stay at the spot of its fake virus", m, $"{(c.Position - there).Length:0.0} m, aim {(c.Aim - there).Length:0.0} m off");
-            else { (items[m.DecoySpot], fakes[m.DecoySpot]) = (IWorld.FakeVirus, m); refill.Remove(m.DecoySpot); m.Count("fake viruses put down"); }
+            else { (items[m.DecoySpot], fakes[m.DecoySpot]) = (IWorld.FakeVirus, m); supply.Taken(m.DecoySpot, now); m.Count("fake viruses put down"); }
             m.DecoyAt = -1;
         }
         for (var i = 0; i < map.Items.Length; i++)
@@ -374,7 +430,6 @@ internal sealed class Arena
                 if (owner == m || (place - c.Position).Length > 2) continue;
                 fakes.Remove(i);
                 items[i] = 0;
-                refill[i] = now + 25000;
                 owner.Count("fake virus hits");
                 Damage(owner, m, 300, true);
                 return;
@@ -383,15 +438,15 @@ internal sealed class Arena
             if (items[i] > 21)
             {
                 var found = Heavy.OfItem(items[i]);
-                if (m.Heavy is not null) { m.Count("super weapons replaced"); m.ReplacedAt = now; }
+                if (m.Spare is not null) continue;
                 items[i] = 0;
-                refill[i] = now + 60000;
+                supply.Taken(i, now);
                 m.Arm(found);
                 continue;
             }
             if (kind == Item.Virus && m.Capsules == 2 || kind == Item.Herb && m.Left >= m.Full) { if (now % 800 < 16) m.Refuse(kind); continue; }
             items[i] = 0;
-            refill[i] = now + 25000;
+            supply.Taken(i, now);
             if (kind == Item.Virus) m.Capsules++;
             if (kind == Item.Herb) m.Left = Math.Min(m.Full, m.Left + 200);
             m.Take(kind);
@@ -414,6 +469,7 @@ internal sealed class Arena
     private void Shoot(Member m, UserCommand c)
     {
         m.Shots++;
+        Valued(m);
         if (m.Awaited is not null) { m.Waits.Add((int)(now - m.AwaitedAt)); m.Awaited = null; }
         if (m.HeavyAt >= 0) { Launch(m, c); return; }
         if (m.Dual)
@@ -441,12 +497,13 @@ internal sealed class Arena
         if (!atMine && m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
         if (Skill.Level(m.Level).Ruthless && m.Brain.State is ("fighting" or "breaking away") && m.Brain.Goal.Contact is { Creature: false, Visible: true } foe)
         {
-            var off = Off(Aim.Expected(foe) + new Vec3(0, foe.Head ? Perception.HeadHeight - Perception.ChestHeight : 0, 0) - c.Eye, ray);
+            var off = Off(Aim.Expected(foe, m.Brain.Hands.Lead(0), c.Eye) + new Vec3(0, foe.Head ? Perception.HeadHeight - Perception.ChestHeight : 0, 0) - c.Eye, ray);
             m.Count(foe.Head ? "shots at heads" : "shots at bodies");
-            if (off > (foe.Head ? 0.13f : 0.25f)) Fault("does not aim at the head", m, $"{off:0.00} m off at {(foe.Place - m.Last).Flat:0.0} m, {m.Brain.State}");
+            if (off > (foe.Head ? 0.18f : 0.25f)) Fault("does not aim at the head", m, $"{off:0.00} m off at {(foe.Place - m.Last).Flat:0.0} m, {m.Brain.State}");
         }
         var reach = 60f;
-        var body = Target(m, c.Eye, ray, 60);
+        var flies = (m.Sidearm || m.Dual ? m.Who.Sidearm : m.Who.Primary).Flies;
+        var body = Aimed(m, c.Eye, ray, flies, out var beside);
         if (body is not null) reach = (body.Last - m.Last).Flat;
         foreach (var mine in mines.ToArray())
         {
@@ -463,19 +520,66 @@ internal sealed class Arena
             Explode(mine);
         }
         if (m.Brain.State == "shooting a landmine") m.Count("shots at mines");
-        if (body is { } victim)
+        if (now < m.DazedUntil) return;
+        if (body is { } victim && random.NextSingle() < Hits((victim.Last - m.Last).Flat, beside, victim.Form is not null, flies))
         {
             m.Hits++;
             if (m.Darts > 0 && ++m.DartHits == 2) m.Count("both darts hit"); else if (m.Darts > 0) m.Count("first dart hits");
-            var head = victim.Form is null && Off(victim.Last + new Vec3(0, Perception.HeadHeight, 0) - c.Eye, ray) < 0.17f;
+            var head = random.NextSingle() < (victim.Form is not null ? 0.04f : Off((flies ? victim.Last : victim.Own!.Seen(now)) + new Vec3(0, Perception.HeadHeight, 0) - c.Eye, ray) < 0.2f ? 0.2f : 0.03f);
             if (victim.Form is null) m.Count(head ? "head hits" : "body hits");
-            Damage(m, victim, m.Darts > 0 ? m.DartHits == 2 ? 800 : 0 : (m.Dual || m.Sidearm ? 45 : 24) * (head ? 3 : 2) / 2, false);
+            Damage(m, victim, m.Darts > 0 ? m.DartHits == 2 ? 800 : 0 : (int)(Bullet(m, (victim.Last - m.Last).Flat) * (head ? 1.5f : 1)), false, word: m.Who.Name == "Ada" && !m.Sidearm ? Blow : 0);
         }
+    }
+
+    private static readonly (float Beside, float Share)[] AtSurvivors = [(0, 0.6f), (0.1f, 0.57f), (0.2f, 0.33f), (0.3f, 0.19f), (0.45f, 0.12f), (0.7f, 0.04f), (0.9f, 0)],
+        AtCreatures = [(0, 0.52f), (0.4f, 0.5f), (0.55f, 0.15f), (0.8f, 0.05f), (0.9f, 0)], Bolts = [(0, 0.85f), (0.4f, 0.8f), (0.6f, 0.1f), (0.9f, 0)];
+
+    private static float Hits(float distance, float beside, bool creature, bool bolt)
+    {
+        var table = bolt ? Bolts : creature ? AtCreatures : AtSurvivors;
+        var i = Array.FindIndex(table, t => t.Beside > beside);
+        if (i < 0) return 0;
+        var (from, to) = (table[Math.Max(0, i - 1)], table[i]);
+        var share = i == 0 ? to.Share : from.Share + (to.Share - from.Share) * (beside - from.Beside) / (to.Beside - from.Beside);
+        return Math.Min(0.95f, share * (distance < 3 ? 0.3f : bolt ? 1 : creature ? distance < 5 ? 0.8f : 1.2f : distance > 13 ? 1.4f : 1));
+    }
+
+    private Member? Aimed(Member m, Vec3 eye, Vec3 ray, bool bolt, out float beside)
+    {
+        (Member? best, var least, beside) = (null, 120f, 0);
+        foreach (var o in members)
+        {
+            if (o == m || o.Own is not { Alive: true } own) continue;
+            var place = bolt ? o.Last + own.Velocity * 0.05f : own.Seen(now);
+            var line = place + new Vec3(0, 0.95f, 0) - eye;
+            var along = line.X * ray.X + line.Y * ray.Y + line.Z * ray.Z;
+            if (along is < 0 or > 60) continue;
+            var miss = line - ray * along;
+            if (miss.Flat > 0.35f) along += 60;
+            if (along < least && miss.Flat < 0.9f && MathF.Abs(miss.Y) < 0.9f && map.Clear(eye, o.Last + new Vec3(0, 1.1f, 0))) (best, least, beside) = (o, along, miss.Flat);
+        }
+        return best;
+    }
+
+    private static float Bullet(Member m, float distance)
+    {
+        var gun = m.Dual || m.Sidearm ? m.Who.Sidearm : m.Who.Primary;
+        const Coin none = 0;
+        var (damage, kind, critical) = gun.Name switch
+        {
+            "Quickdraw Army" => (100, Coin.QuickdrawDamage, Coin.Health), "MUP" or "USW" => (105, none, Coin.Health), "Samurai Edge" or "M45A1" => (110, none, Coin.Health),
+            "Glock 17" => (100, Coin.GlockDamage, Coin.GlockCritical), "W870" => ((int)Math.Clamp(300 - 25 * distance, 60, 260), none, Coin.Health), "MQ11" => (40, none, Coin.Health),
+            "M4" => (50, Coin.RifleDamage, Coin.RifleCritical), "AKM" => (50, Coin.AkmDamage, Coin.Health), "LE5" => (50, none, Coin.Health), "Crossbow" => (240, Coin.CrossbowDamage, Coin.CrossbowCritical),
+            "M110" => (150, Coin.M110Damage, Coin.M110Critical), "PKM" => (55, Coin.PkmDamage, Coin.Health), _ => (100, none, Coin.Health)
+        };
+        int Level(Coin coin) => m.Who.Coins.FirstOrDefault(c => c.Kind == coin).Level;
+        var more = Level(kind) switch { 1 => 1.08f, 2 => 1.12f, 3 => 1.15f, _ => 1 };
+        return damage * more * (1 + 0.5f * (critical == Coin.Health ? 0.1f : 0.1f + Level(critical) switch { 1 => 0.15f, 2 => 0.23f, 3 => 0.3f, _ => 0 }));
     }
 
     private void Heavies(Member m, UserCommand c, bool heavy)
     {
-        if (heavy && now - m.ReplacedAt > 1500 && (m.Heavy is null || (c.WeaponSync & 0xff) != (uint)m.Heavy.Index)) { Fault("a super weapon it does not have", m, $"{c.WeaponSync:x8}, has {m.Heavy?.Name}"); return; }
+        if (heavy && (m.Heavy is null || (c.WeaponSync & 0xff) != (uint)m.Heavy.Index)) { Fault("a super weapon it does not have", m, $"{c.WeaponSync:x8}, has {m.Heavy?.Name}"); return; }
         if (heavy && !Skill.Level(m.Level).Ruthless) Fault("a super weapon below nightmare", m, "");
         if (heavy && c.WeaponSync >> 24 != 1) Fault("impossible magazine", m, $"{c.WeaponSync:x8}");
         if (m.HeavyAt == -2) (m.HeavyAt, m.DrawnAt) = (-1, now);
@@ -492,7 +596,11 @@ internal sealed class Arena
         if ((c.WeaponSync >> 8 & 0xff) != 3) Fault("fires another weapon than the one in the hand", m, $"{c.WeaponSync:x8}");
         if (heavy.Shell > 0 != (c.Shell != m.ShellBefore)) Fault("puts down the wrong thing", m, $"{heavy.Name}: {c.Shell:x}");
         if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, heavy.Name);
-        (m.Heavy, m.HeavyAt) = (null, -2);
+        if (m.Foe is null || now - m.FoeAt < 180) Fault("fires a super weapon by reflex", m, $"{heavy.Name}, {now - m.FoeAt} ms after it came into view");
+        if (m.Brain.Goal.Contact is { Left: > 0 } weak && weak.Left < weak.Actor.MaxHealth * 0.3f && heavy.Blast == 0) Fault("wastes a super weapon", m, $"{weak.Left} of {weak.Actor.MaxHealth} left");
+        m.Waited.Add((int)(now - m.FoeAt));
+        if (m.Brain.Goal.Contact is { } target) m.Count(target.Left > 0 && target.Left * 4 <= target.Actor.MaxHealth ? "super weapon at a weak enemy" : target.Creature ? "super weapon at a creature" : "super weapon at a survivor");
+        (m.Heavy, m.Spare, m.HeavyAt) = (m.Spare, null, -2);
         m.Count("super weapon shots");
         var (ray, eye, drops) = ((c.Aim - c.Eye) * (1 / Math.Max(0.01f, (c.Aim - c.Eye).Length)), c.Eye, random.Next(2) == 0);
         if (heavy.Speed == 0)
@@ -500,8 +608,8 @@ internal sealed class Arena
             if (Target(m, eye, ray, 40) is not { } struck) return;
             m.Count("super weapon hits");
             var life = struck.Life;
-            foreach (var (at, damage) in new[] { (100, 40), (600, 40), (1100, 80), (1600, 80), (2000, 160) })
-                timers.Add((now + at, () => { if (struck.Life == life && struck.Own is { Alive: true }) Damage(m, struck, damage, false); }));
+            foreach (var (at, damage) in new[] { (100, 120), (590, 120), (1080, 120), (1580, 120), (1960, 240) })
+                timers.Add((now + at, () => { if (struck.Life == life && struck.Own is { Alive: true }) Damage(m, struck, damage, false, word: at == 100 ? Current : 0); }));
             return;
         }
         Fly(m, "super weapon", eye, ray, heavy.Speed, drops && heavy.Drop > 0 ? 5 : 0, heavy.Blast + 0.5f, heavy.Item switch { 22 => 650, 24 or 27 => 350, _ => 450 }, 0, eye);
@@ -520,17 +628,43 @@ internal sealed class Arena
         var caught = members.Where(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last + new Vec3(0, 1, 0) - place).Length < blast
             && map.Clear(place, o.Last + new Vec3(0, 1, 0))).ToArray();
         if ((m.Last - place).Flat < 2.5f) m.Count(name + " at its own feet");
-        foreach (var o in caught) Damage(m, o, (int)(damage * (1 - 0.35f * Math.Min(1, (o.Last + new Vec3(0, 1, 0) - place).Length / blast))), true);
+        foreach (var o in caught) Damage(m, o, (int)(damage * (1 - 0.35f * Math.Min(1, (o.Last + new Vec3(0, 1, 0) - place).Length / blast))), true, word: name == "super weapon" ? Blown : 0);
         m.Count(caught.Length == 0 ? name + " misses" : body ? name + " hits" : name + " hits by the explosion");
     }
 
-    private bool Seen(Member m, Member o) => (o.Last - m.Last).Flat < 20 && Perception.CanSee(map, m.Last, o.Last);
+    private void Valued(Member m)
+    {
+        if (m.Brain.Goal.Contact?.Actor is not { Alive: true } chosen) return;
+        var open = members.Where(o => o != m && o.Own is { Alive: true } own && !own.Protected(now) && Seen(m, o)).ToArray();
+        if (open.Length < 2 || open.All(o => o.Own != chosen)) return;
+        var worth = open.Select(o => board.Worth(m.OwnSlot, m.Form?.Rank ?? 0, o.OwnSlot).Total).ToArray();
+        if (worth.Min() == worth.Max()) return;
+        m.Choices++;
+        if (worth[Array.FindIndex(open, o => o.Own == chosen)] == worth.Max()) m.Valued++;
+    }
+
+    private bool Seen(Member m, Member o) => (o.Last - m.Last).Flat < 20 && Perception.CanSee(map, m.Last, o.Last, Perception.ChestHeight, ref m.Walls[o.OwnSlot]);
+
+    private void Keep(Member m)
+    {
+        var goal = m.Brain.Goal;
+        if (goal is { Goal: Goal.Fight, Contact: { Visible: true } foe })
+        {
+            if (m.Foe != foe.Actor || now - m.FoeSeen > 900) (m.Foe, m.FoeAt) = (foe.Actor, now);
+            m.FoeSeen = now;
+        }
+        foreach (var i in map.Shelves)
+            if (map.Items[i].Position is var place && (place - m.Last).Flat is var d && d < 26
+                && (d < 3 || map.Clear(m.Last + new Vec3(0, Perception.EyeHeight, 0), place + new Vec3(0, 0.3f, 0), ref m.Walls[members.Length + i]))) m.Shelves[i] = now;
+        if (goal.Goal == Goal.Weapon && (map.Items[goal.Spot].Position - m.Last).Flat > 38 && now - m.Shelves.GetValueOrDefault(goal.Spot, -100000) > 61000)
+            Fault("runs for a super weapon it cannot know of", m, $"{(map.Items[goal.Spot].Position - m.Last).Flat:0} m away");
+    }
 
     private static float Off(Vec3 line, Vec3 ray) => (line - ray * (line.X * ray.X + line.Y * ray.Y + line.Z * ray.Z)).Length;
 
     private void Watch(Member m, UserCommand c)
     {
-        var open = members.Any(o => o != m && o.Own is { Alive: true } own && !own.Protected(now) && (o.Last - m.Last).Flat < 20 && Perception.CanSee(map, m.Last, o.Last));
+        var open = members.Any(o => o != m && o.Own is { Alive: true } own && !own.Protected(now) && Seen(m, o));
         if (!open) { (m.BlankAt, m.SawAt) = (now, -1); return; }
         if (m.SawAt == -1) m.SawAt = now - m.BlankAt < 50 && m.ReloadAt < 0 && now - m.DrawnAt > 1000 && m.Rounds > 0 ? now : -2;
         if (m.SawAt < 0) return;
@@ -565,10 +699,6 @@ internal sealed class Arena
                 if (m.StanceAt >= 0 && now - m.StanceAt > 15060) Fault("stance: too long", m, "");
             }
         }
-        if (now < m.RunUntil && m.Who.Name == "Lobo")
-            foreach (var o in members)
-                if (o != m && o.Own is { Alive: true } && now >= o.SafeUntil && o.Last - m.Last is var line && line.Flat < 1.4f && MathF.Abs(line.Y) < 2)
-                { m.RunUntil = 0; m.Count("Charge hits"); Damage(m, o, 200, true); break; }
         (m.Skills, m.ShellBefore, m.Shell) = (c.Skills, m.Shell, c.Shell);
     }
 
@@ -707,7 +837,7 @@ internal sealed class Arena
         var blast = 600 * (gauge < 0.28f ? 0.35f + 0.36f * gauge : gauge < 0.7f ? 0.45f + 0.476f * (gauge - 0.28f) : 0.65f + 1.167f * (gauge - 0.7f)) * (enraged ? 1.5f : 1);
         timers.Add((now + (a.Use == Use.Explode ? 300 : a.Use == Use.Leap ? a.Impact : 380), () =>
         {
-            if (m.Life != life || m.Own is not { Alive: true } || a.Use != Use.Explode && m.Action != action) return;
+            if (m.Life != life || m.Own is not { Alive: true } || a.Use != Use.Explode && (m.Action != action || now < m.DazedUntil)) return;
             var ray = m.Command!.Aim - m.Command.Eye;
             if (a.Flight > 0 && !m.Command.Hold) { Fault("throws without aiming", m, a.Name); return; }
             foreach (var o in members)
@@ -725,7 +855,7 @@ internal sealed class Arena
                     _ => line.Flat < 1.9f && off < 0.9f
                 } && MathF.Abs(line.Y) < 2;
                 if (verbose && a.Use == Use.Combo) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {a.Name} at {o.OwnSlot}: {line.Flat:0.0} m, off {off:0.0}, up {line.Y:0.0}, {(hit ? "hit" : "miss")}");
-                if (hit) { m.Count(a.Flight > 0 ? a.Name + " hits" : "melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? 120 : a.Use == Use.Explode ? (int)blast : 200, true); }
+                if (hit) { m.Count(a.Flight > 0 ? a.Name + " hits" : "melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? form.Rank == 1 ? 148 : 120 : a.Use == Use.Explode ? (int)blast : 200, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0); }
             }
             if (a.Use == Use.Explode) { m.Count($"explosions that hit {members.Count(o => o != m && (o.Last - m.Last).Flat < 2.3f && o.Own is not null && o.SafeUntil <= now)}"); Kill(null, m); }
         }));
@@ -750,6 +880,7 @@ internal sealed class Arena
         m.HookUntil = s.Kind == SkillKind.Hook ? now + s.Busy : 0;
         m.AimedUntil = s.Kind is SkillKind.Decoy or SkillKind.Hook or SkillKind.Trap or SkillKind.Flash or SkillKind.Mine ? now + s.Busy - 20 : 0;
         if (s.Kind == SkillKind.Mine) Lay(m, m.Life);
+        if (s.Name is "Turret" or "Drone") Guard(m, m.Life, s.Name == "Turret" ? m.Last : null, s.Name, now + 12000);
         if (s.Kind == SkillKind.Decoy)
         {
             var spot = Enumerable.Range(0, map.Items.Length).MinBy(i => (map.Items[i].Position - c.Aim).Length);
@@ -760,21 +891,94 @@ internal sealed class Arena
             else (m.DecoyAt, m.DecoySpot) = (now, spot);
         }
         if (s.Damage > 0) m.BlowAt = now;
-        if (s.Kind == SkillKind.Charge) m.RunUntil = now + 2000;
-        if (s.Kind != SkillKind.Melee) return;
+        if (s.Kind == SkillKind.Charge) { m.RunUntil = now + 2000; Charge(m, m.Life, []); }
+        Effect(m, s);
+        if (s.Kind != SkillKind.Melee || now < m.DazedUntil) return;
         foreach (var o in members)
         {
             if (o == m || o.Own is not { Alive: true } || now < o.SafeUntil) continue;
             var line = o.Last - m.Last;
             if (line.Flat < 2.3f && MathF.Abs(Angle.Wrap(line.Heading - c.Look)) < 0.9f && MathF.Abs(line.Y) < 2)
-            { m.Count(s.Name + " hits"); Damage(m, o, 400, true); }
+            { m.Count(s.Name + " hits"); Damage(m, o, s.Damage, true); }
         }
     }
+
+    private void Effect(Member m, SurvivorSkill s)
+    {
+        var life = m.Life;
+        void After(int ms, Action act) => timers.Add((now + ms, () => { if (m.Life == life && m.Own is { Alive: true }) act(); }));
+        IEnumerable<Member> Others(Func<Member, bool> which) => members.Where(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && which(o)).ToArray();
+        void Daze(Member o) { if (!o.Own!.Protected(now)) o.DazedUntil = Math.Max(o.DazedUntil, now + 2000); }
+        bool Ahead(Member o, float far, float wide)
+        {
+            var line = o.Last - m.Last;
+            return line.Flat < far && MathF.Abs(Angle.Wrap(line.Heading - m.Looking)) * line.Flat < wide && Perception.CanSee(map, m.Last, o.Last);
+        }
+        switch (s.Kind)
+        {
+            case SkillKind.Hook:
+                After(650, () =>
+                {
+                    if (Others(o => Ahead(o, 25, 1)).MinBy(o => (o.Last - m.Last).Flat) is not { } hit || random.Next(5) == 0) return;
+                    var end = hit.Last;
+                    foreach (var o in Others(o => (o.Last - end).Length < 3 && Perception.CanSee(map, end, o.Last))) { m.Count("arrow hits"); Damage(m, o, 270, true, word: Bolt); }
+                });
+                break;
+            case SkillKind.Trap:
+                After(400, () => { foreach (var o in Others(o => Ahead(o, 6.5f, 1.5f))) { m.Count("trap hits"); Daze(o); Damage(m, o, 50, false, word: Current); } });
+                break;
+            case SkillKind.Flash:
+                After(1000, () =>
+                {
+                    var end = m.Last;
+                    for (var way = 0.5f; way < 6.5f && map.Clear(m.Last + new Vec3(0, 1, 0), m.Last + Vec3.Along(m.Looking) * way + new Vec3(0, 1, 0)); way += 0.5f) end = m.Last + Vec3.Along(m.Looking) * way;
+                    foreach (var o in Others(o => (o.Last - end).Flat < 6 && Perception.CanSee(map, end, o.Last) && MathF.Abs(Angle.Wrap((end - o.Last).Heading - o.Looking)) < 1.5f))
+                    { m.Count("flash hits"); Daze(o); if (!o.Own!.Protected(now)) Strike(o, Flash); }
+                });
+                break;
+            case SkillKind.Heal:
+                m.Own!.ProtectedUntil = Math.Max(m.Own.ProtectedUntil, now + m.Who.HealGuard);
+                After(600, () => { m.Left = Math.Min(m.Full, m.Left + m.Full / 5); m.Stamina = Math.Min(m.Who.Stamina, m.Stamina + 2); });
+                break;
+        }
+    }
+
+    private void Charge(Member m, int life, List<Member> hit) => timers.Add((now + 50, () =>
+    {
+        if (now > m.RunUntil || m.Life != life || m.Own is not { Alive: true }) return;
+        foreach (var o in members.Where(o => o != m && !hit.Contains(o) && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - m.Last).Length < 1.3f).ToArray())
+        { hit.Add(o); m.Count("charge hits"); Damage(m, o, 215, true); }
+        Charge(m, life, hit);
+    }));
+
+    private void Down(Member m, UserCommand c)
+    {
+        var pressed = c.TriggerId != m.TriggerId && c.Trigger is not (Trigger.None or Trigger.ChangeWeapon) ? c.Trigger : Trigger.None;
+        if (pressed is Trigger.Attack && now < m.CoughUntil - 40) Fault("shoots while it coughs", m, $"{m.CoughUntil - now} ms left");
+        if (now >= m.StunnedUntil - 40 || now - m.StunnedAt < 40) return;
+        if (pressed == Trigger.Dodge)
+        {
+            if (now < m.RiseAt - 40) Fault("rolls out of a hit too early", m, $"{m.RiseAt - now} ms");
+            m.Count("rolls out of a hit");
+            m.StunnedUntil = now;
+        }
+        else if (pressed != Trigger.None) Fault("acts while it is stunned", m, $"{pressed}, {m.StunnedUntil - now} ms left");
+        else if (m.Pace > 0.6f) Fault("moves while it is stunned", m, $"{m.Pace:0.0} m/s, {m.StunnedUntil - now} ms left");
+    }
+
+    private void Guard(Member m, int life, Vec3? place, string name, long end) => timers.Add((now + 1000, () =>
+    {
+        if (now > end || m.Life != life || m.Own is not { Alive: true }) return;
+        var from = place ?? m.Last;
+        var foe = members.Where(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - from).Flat < (place is null ? 10 : 15) && Perception.CanSee(map, from, o.Last)).MinBy(o => (o.Last - from).Flat);
+        if (foe is not null && random.Next(2) == 0) { m.Count(name + " hits"); Damage(m, foe, 100, false); }
+        Guard(m, life, place, name, end);
+    }));
 
     private void Run(Member m, int life, int action, long end)
     {
         if (m.Life != life || m.Own is not { Alive: true } || m.Action != action) return;
-        var hit = members.FirstOrDefault(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - m.Last).Flat < 1.5f && MathF.Abs(o.Last.Y - m.Last.Y) < 2);
+        var hit = now < m.DazedUntil ? null : members.FirstOrDefault(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - m.Last).Flat < 1.5f && MathF.Abs(o.Last.Y - m.Last.Y) < 2);
         if (hit is null && now < end) { timers.Add((now + 50, () => Run(m, life, action, end))); return; }
         m.BusyUntil = m.ReadyAt = now + Form.RushEnd + 20;
         if (hit is null) return;
@@ -791,7 +995,19 @@ internal sealed class Arena
         }));
     }
 
-    private void Damage(Member from, Member to, int damage, bool heavy)
+    private const long Blow = 0x4010100, Fall = 0x4020300, Bolt = 0x4010300, Blown = 0x4010400, Current = 0x4000700, Flash = 0x4000500;
+
+    private void Strike(Member m, long word)
+    {
+        if (m.Form is not null || m.Own is not { Alive: true } || m.Tough && word is not (Current or Flash) || Stun.Of(word, 0) is not { } stun) return;
+        m.Count("stunned");
+        (m.StunnedAt, m.StunnedUntil, m.RiseAt) = (now, Math.Max(m.StunnedUntil, now + stun.Time), Math.Max(m.RiseAt, now + stun.Roll));
+        (m.StillSince, m.AimedUntil, m.HookUntil, m.DecoyAt, m.RollLoads, m.RunUntil) = (m.StunnedUntil, 0, 0, -1, false, 0);
+        m.Action++;
+        m.Strike(stun);
+    }
+
+    private void Damage(Member from, Member to, int damage, bool heavy, bool held = false, long word = 0)
     {
         if (now < to.SafeUntil) return;
         if (to.Own is { } body && body.Protected(now))
@@ -800,14 +1016,16 @@ internal sealed class Arena
             foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
             return;
         }
-        to.Left -= damage;
+        if (from.Play is { } play) play.Damage += (long)Math.Min(damage, to.Left);
+        to.Left = !to.Tough ? to.Left - damage : to.Left > 50 ? Math.Max(to.Left - damage, 50) : to.Left;
         if (to.Own is { } hurt) hurt.Taken += damage;
         foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
-        if (to.Left <= 0) { Kill(from, to); return; }
+        if (to.Left <= 0) { Kill(from, to, held && to.Form is null); return; }
         if (heavy && to.Form is null) to.Tell((int)to.Left);
-        var thrown = heavy && (to.Form is not null || random.Next(4) == 0);
-        if (thrown) Throw(to);
-        if (to.ReloadAt >= 0 && heavy && (random.Next(2) == 0 || thrown))
+        var thrown = (heavy || word != 0) && !(to.Tough && word is not (Current or Flash));
+        if (thrown && to.Form is not null) { if (heavy) Throw(to); }
+        else if (thrown) Strike(to, word != 0 ? word : damage >= 200 ? Fall : Blow);
+        if (to.ReloadAt >= 0 && thrown)
         {
             to.ReloadAt = -1;
             to.TakeBack((to.Sidearm ? to.Who.Sidearm.Magazine : to.Who.Primary.Magazine) - (to.Sidearm ? to.Pistol : to.Rounds));
@@ -820,20 +1038,32 @@ internal sealed class Arena
         (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.Raised, m.AimedUntil, m.HookUntil, m.RollLoads) = (0, now, now, now, 0, 0, 0, false);
         m.Action++;
         var heavy = random.Next(4) == 0;
-        if (m.Form is not null) m.StillSince = m.StunnedUntil = Math.Max(m.StunnedUntil, now + (heavy ? 1800 : 550));
-        else m.StillSince = now;
+        var time = Stun.OfCreature(heavy ? 3002 : 3001, m.Form!.Name);
+        m.StillSince = m.StunnedUntil = Math.Max(m.StunnedUntil, now + time);
         (m.Doing, m.ReadyAt) = (null, 0);
-        m.Throw(m.Last, heavy);
+        m.Throw(m.Last, time);
     }
 
-    private void Kill(Member? by, Member m)
+    private void Kill(Member? by, Member m, bool held = false)
     {
-        if (by is not null) by.Kills++;
+        m.Lost += Math.Min(Scoreboard.Death, board.Score(m.OwnSlot));
+        if (by is null) board.Died(m.OwnSlot);
+        else
+        {
+            var p = board.Killed(by.OwnSlot, by.Form?.Rank ?? 0, m.OwnSlot, held);
+            by.Kills++;
+            by.Won = new(by.Won.Base + p.Base, by.Won.Revenge + p.Revenge, by.Won.Shutdown + p.Shutdown, by.Won.Place + p.Place, by.Won.Grab + p.Grab);
+            by.Now.Points += p.Total;
+            by.Now.Kills++;
+            if (by.Play is { } play) (play.Kills, play.Points) = (play.Kills + 1, play.Points + p.Total);
+            by.BestStreak = Math.Max(by.BestStreak, board.Streak(by.OwnSlot));
+        }
         m.Deaths++;
         if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] dies{(by is null ? "" : $" by {by.OwnSlot}")}");
         m.Own!.Alive = false;
-        m.SpawnAt = now + 3500;
-        timers.Add((now + 3000, () => m.Own = null));
+        var life = m.Life;
+        m.SpawnAt = now + (m.Form is null && !Humans ? 1900 : 8000);
+        timers.Add((now + (m.Form is null ? 1700 : 3000), () => { if (m.Life == life) m.Own = null; }));
     }
 
     public static int CheckNavigation(NavMap[] maps, TextWriter output)

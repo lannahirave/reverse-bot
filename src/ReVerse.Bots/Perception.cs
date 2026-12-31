@@ -2,14 +2,14 @@ namespace ReVerse.Bots;
 
 internal sealed record Skill(int Reaction, float AimError, float TurnSpeed, float Burst, float View, float Hearing, float Guess,
     float Dodge, float Items, bool Spray, int Scent,
-    int Scan = 100, float Snap = 14, float Swing = 70, bool Sharp = false, int Step = 16, int Quiet = 8000, bool Ruthless = false)
+    int Scan = 100, float Snap = 14, float Swing = 70, bool Sharp = false, int Step = 16, int Quiet = 8000, bool Ruthless = false, float Points = 0)
 {
     private static readonly Skill[] All =
     [
         new(650, 0.085f, 3.0f, 0.5f, 1.0f, 9, 12, 0.1f, 12, false, 6000), new(420, 0.050f, 4.5f, 0.7f, 1.1f, 12, 9, 0.3f, 22, false, 5000),
         new(280, 0.028f, 6.5f, 0.85f, 1.2f, 15, 7, 0.55f, 35, false, 4000), 
-        new(10, 0.005f, 120f, 1f, MathF.PI * 0.75f, 28, 4, 0.9f, 60, true, 2000, Scan: 1, Snap: 100, Swing: 20000, Sharp: true, Step: 8),
-        new(1, 0, 120f, 1f, MathF.PI, 45, 1.5f, 1f, 120, true, 500, Scan: 1, Snap: 100, Swing: 20000, Sharp: true, Step: 8, Quiet: 1500, Ruthless: true)
+        new(10, 0.005f, 120f, 1f, MathF.PI * 0.75f, 28, 4, 0.9f, 60, true, 2000, Scan: 1, Snap: 100, Swing: 20000, Sharp: true, Step: 8, Points: 100),
+        new(1, 0, 120f, 1f, MathF.PI, 45, 1.5f, 1f, 120, true, 500, Scan: 1, Snap: 100, Swing: 20000, Sharp: true, Step: 8, Quiet: 1500, Ruthless: true, Points: 100)
     ];
     public static Skill Level(int level) => All[Math.Clamp(level, 0, All.Length - 1)];
 }
@@ -18,6 +18,7 @@ internal sealed class Contact(Actor actor)
 {
     public Actor Actor { get; } = actor;
     public Vec3 Place { get; set; }
+    public Vec3 Shown { get; set; }
     public Vec3 Velocity { get; set; }
     public bool Visible { get; set; }
     public bool Head { get; set; }
@@ -30,6 +31,7 @@ internal sealed class Contact(Actor actor)
     public bool Creature => Actor.Creature;
     public int Healed { get; set; }
     public int Left => Math.Clamp(Actor.MaxHealth - Actor.Taken + Healed, 0, Actor.MaxHealth);
+    public int Rest => Left > 0 ? Left : Actor.MaxHealth / 3;
 
     public float Sure(long now) => Visible ? 1 : Math.Clamp(1 - (now - SeenAt) / 8000f, 0, 1) * (Blur > 0 ? 0.7f : 0.9f);
 }
@@ -40,9 +42,37 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
     private readonly Dictionary<int, Contact> contacts = [];
     private readonly Dictionary<int, long> heard = [];
     private long nextScan, lastContact, nextHunch;
+    private int[] walls = [];
 
     public IEnumerable<Contact> Contacts => contacts.Values;
+    private const int ShelfMemory = 60000;
+    private const float ShelfReach = 25, ShelfView = 1;
+    private readonly Dictionary<int, (int What, long At)> shelves = [];
+    private long nextShelf;
+
+    public int? Shelf(int spot, long now) => shelves.TryGetValue(spot, out var s) && now - s.At < ShelfMemory ? s.What : null;
+
+    public void Forget() { shelves.Clear(); beganAt = -1; }
+
+    private void Shelves(long now, Vec3 position, float look, NavMap map)
+    {
+        nextShelf = now + 200;
+        foreach (var i in map.Shelves)
+        {
+            var place = map.Items[i].Position;
+            var line = place - position;
+            if (line.Flat > ShelfReach) continue;
+            if (line.Flat > 2 && (MathF.Abs(Angle.Wrap(line.Heading - look)) > ShelfView
+                || !map.Clear(position + new Vec3(0, EyeHeight, 0), place + new Vec3(0, 0.3f, 0)))) continue;
+            shelves[i] = (world.Items.GetValueOrDefault(i), now);
+        }
+    }
+
     public Contact? Get(int slot) => contacts.GetValueOrDefault(slot);
+
+    private long beganAt = -1;
+    public float Pace(long now) => (world.Board.Score(world.OwnSlot) + 25) / (60 + (beganAt < 0 ? 0 : now - beganAt) / 1000f);
+    public int Worth(Contact c, int rank) => world.Board.Worth(world.OwnSlot, rank, c.Actor.Slot).Total;
 
     public void Reset(long now)
     {
@@ -53,6 +83,7 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
 
     public bool Update(long now, float seconds, Vec3 position, float look, NavMap? map)
     {
+        if (beganAt < 0) beganAt = now;
         foreach (var (slot, c) in contacts.ToArray())
         {
             if (!c.Actor.Alive || !world.Actors.Contains(c.Actor)) { contacts.Remove(slot); nextScan = now; continue; }
@@ -62,11 +93,12 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
                 else (c.Visible, c.Head, c.Since) = (false, false, -1);
             }
             var speed = now - c.Actor.MovedAt > 250 ? default : c.Actor.Velocity;
-            if (c.Visible) (c.Place, c.SeenAt, c.SightedAt) = (c.Actor.Position, now, now);
+            if (c.Visible) (c.Place, c.Shown, c.SeenAt, c.SightedAt) = (c.Actor.Position, c.Actor.Seen(now), now, now);
             c.Velocity += (c.Visible ? speed - c.Velocity : c.Velocity * -1) * Math.Clamp(seconds * 1000 / (40 + skill.Reaction * 0.4f), 0, 1);
         }
         if (now < nextScan) return false;
         nextScan = now + skill.Scan;
+        if (skill.Ruthless && map is not null && now >= nextShelf) Shelves(now, position, look, map);
 
         foreach (var (slot, c) in contacts.ToArray())
             if (now - c.SeenAt > 8000) contacts.Remove(slot);
@@ -82,7 +114,7 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
             {
                 if (known is null) contacts[enemy.Slot] = known = new Contact(enemy) { Velocity = default };
                 if (!known.Visible || known.Since < 0) known.Since = now - (now - known.SightedAt < 1200 ? skill.Reaction / 2 : 0);
-                (known.Visible, known.Head, known.SeenAt, known.SightedAt, known.Place, known.Blur) = (true, head, now, now, enemy.Position, 0);
+                (known.Visible, known.Head, known.SeenAt, known.SightedAt, known.Place, known.Shown, known.Blur) = (true, head, now, now, enemy.Position, enemy.Seen(now), 0);
                 lastContact = now;
                 continue;
             }
@@ -98,10 +130,12 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
     private bool Sees(NavMap? map, Vec3 position, float look, Contact? known, Actor enemy, out bool head)
     {
         head = false;
+        if (enemy.Slot * 2 + 1 >= walls.Length) Array.Resize(ref walls, enemy.Slot * 2 + 2);
         var line = enemy.Position - position;
         var wide = line.Flat < 2.5f ? MathF.PI : known is { Visible: true } ? skill.View + 0.5f : skill.View;
         return line.Flat < 45 && MathF.Abs(Angle.Wrap(line.Heading - look)) < wide
-            && ((head = CanSee(map, position, enemy.Position, HeadHeight)) && skill.Ruthless && !enemy.Creature || CanSee(map, position, enemy.Position));
+            && ((head = CanSee(map, position, enemy.Position, HeadHeight, ref walls[enemy.Slot * 2])) && skill.Ruthless && !enemy.Creature
+                || CanSee(map, position, enemy.Position, ChestHeight, ref walls[enemy.Slot * 2 + 1]));
     }
 
     public void Herb(Vec3 spot, int health)
@@ -187,8 +221,10 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
         return false;
     }
 
-    public static bool CanSee(NavMap? map, Vec3 from, Vec3 to, float height = ChestHeight) =>
-        map is null || map.Clear(from + new Vec3(0, EyeHeight, 0), to + new Vec3(0, height, 0));
+    public static bool CanSee(NavMap? map, Vec3 from, Vec3 to, float height = ChestHeight) { var last = -1; return CanSee(map, from, to, height, ref last); }
+
+    public static bool CanSee(NavMap? map, Vec3 from, Vec3 to, float height, ref int last) =>
+        map is null || map.Clear(from + new Vec3(0, EyeHeight, 0), to + new Vec3(0, height, 0), ref last);
 }
 
 internal static class Angle

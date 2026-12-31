@@ -1,6 +1,6 @@
 namespace ReVerse.Bots;
 
-internal sealed record Gun(string Name, int Type, int Index, int Magazine, bool Automatic, int Interval = 420, float Ideal = 9, float Far = 18, int Load = 2600, int Rapid = 0);
+internal sealed record Gun(string Name, int Type, int Index, int Magazine, bool Automatic, int Interval = 420, float Ideal = 9, float Far = 18, int Load = 2600, int Rapid = 0, bool Flies = false);
 
 internal sealed record Heavy(string Name, int Type, int Item, int Index, float Speed, Gun Gun, int Shell = 0, float Drop = 0, float Blast = 0)
 {
@@ -76,6 +76,10 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
 
     public bool DodgeLoads => Name == "Claire";
 
+    public long HealGuard => Coins.FirstOrDefault(c => c.Kind == Coin.FirstAidShield).Level is > 0 and var level ? 1500 + 500 * level : 0;
+
+    public long ToughTime => 4500 + (Coins.FirstOrDefault(c => c.Kind == Coin.ToughTime).Level is > 0 and var level ? 500 + 500 * level : 0);
+
     public long Recharge(int slot) => slot == 0 ? Recharge(First) : Recharge(Second);
     private long Recharge(SurvivorSkill skill) => skill.Cooldown * 10L * (100 - Percent(skill.Faster));
 
@@ -90,7 +94,7 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
         SamuraiEdge = new("Samurai Edge", 1536, 7, 15, false), Glock = new("Glock 17", 2048, 9, 17, false, 267, 8, Load: 950),
         M45 = new("M45A1", 2304, 10, 7, false, 500), W870 = new("W870", 20480, 25, 4, false, 985, 5, 12), MQ11 = new("MQ11", 24576, 35, 50, true, Ideal: 7, Far: 15),
         M4 = new("M4", 24832, 36, 30, true), LE5 = new("LE5", 25088, 37, 32, true, Ideal: 7, Load: 2020), AKM = new("AKM", 25344, 38, 30, true, Load: 2020),
-        Crossbow = new("Crossbow", 33024, 62, 1, false, 1000, 11, 22, 500), M110 = new("M110", 33536, 64, 6, false, 384, 14, 32, 1300),
+        Crossbow = new("Crossbow", 33024, 62, 1, false, 1000, 11, 22, 500, Flies: true), M110 = new("M110", 33536, 64, 6, false, 384, 14, 32, 1300),
         PKM = new("PKM", 33792, 65, 100, true, Ideal: 7, Far: 22, Load: 3250);
 
     private static SurvivorSkill Blow(string name, int damage, int busy = 1300, Coin faster = 0) => new(name, SkillKind.Melee, 7, 1, busy, [(busy, 1)], damage, Faster: faster);
@@ -114,7 +118,7 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
             [4, 3, 2, new object?[] { 1, 1, 1, 1, 4, 1 }, new object?[] { 59, 70 }, new object?[] { 1536, 24832 }, 4611, 256],
             [(Coin.RifleRate, 1), (Coin.RifleDamage, 3), (Coin.Health, 3), (Coin.RifleCritical, 3), (Coin.CreatureHealth, 3), (Coin.CreatureEnergy, 3), (Coin.CreatureTime, 3)]),
         new("Chris", 7, ["Chris"], 500, 3, 8000, USW, AKM, 38,
-            Blow("Charge Fist", 400), new("Tough", SkillKind.Armor, 10, 1, 1200, [(1200, 1)], Faster: Coin.ToughRecharge),
+            Blow("Charge Fist", 400), new("Tough", SkillKind.Armor, 10, 1, 1200, [], Faster: Coin.ToughRecharge),
             [7, 0, 0, new object?[] { 1, 1, 0, 2, 4, 2 }, new object?[] { 0, 21 }, new object?[] { 1024, 25344 }, 65534, 65534],
             [(Coin.ToughTime, 3), (Coin.ToughRecharge, 3), (Coin.AkmDamage, 3), (Coin.Health, 3), (Coin.CreatureHealth, 3), (Coin.CreatureArmor, 3), (Coin.CreatureEnergy, 3)]),
         new("Ada", 6, ["Ada"], 500, 3, 5000, Broom, Crossbow, 12,

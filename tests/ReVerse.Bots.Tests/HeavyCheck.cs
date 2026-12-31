@@ -55,12 +55,14 @@ internal static class HeavyCheck
         {
             Fresh();
             hands.Arm(Heavy.OfType(0x7201)!);
-            Play(2000, now => hands.Swap(true, now));
+            Play(1500, now => hands.Swap(true, now));
             hands.Arm(Heavy.OfType(type));
-            Play(2000, now => { if (hands.HeavyOut) hands.Shoot(now); });
-            Expect(Clean() && !hands.HeavyOut && hands.Heavy?.Name == name && sent.All(s => s.Key != Trigger.Attack), $"{name ?? "one it cannot use"} picked up with another in the hand: put away with the key first");
-            Play(2500, now => hands.Swap(true, now));
-            Expect(Clean() && sent.Any(s => s.At > 14_000 && Held(s.Word)) == name is not null, name is null ? "and nothing to draw after that" : "and the new one is drawn");
+            Play(16);
+            Expect(hands.HeavyOut && hands.Heavy!.Name == "acid launcher", $"{name ?? "one it cannot use"} picked up with another in the hand: that one stays there");
+            Play(4500, now => { if (!hands.HeavyOut) hands.Swap(true, now); else hands.Shoot(now); });
+            var words = sent.Where(s => Held(s.Word)).Select(s => s.Word & 0xff).Distinct().ToArray();
+            Expect(Clean() && words.SequenceEqual(name is null ? [0x30u] : [0x30u, 0x2du]) && hands.Heavy is null && sent.Count(s => s.Key == Trigger.Attack && Held(s.Word)) == words.Length,
+                name is null ? "and nothing to draw after its shot" : "and the new one is drawn and fired after its shot");
         }
 
         Fresh();

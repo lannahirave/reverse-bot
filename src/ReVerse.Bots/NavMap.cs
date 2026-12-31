@@ -23,10 +23,15 @@ internal sealed class NavMap
     private readonly int sizeX, sizeY, sizeZ;
     private readonly int solid;
     private readonly byte[] data;
+    private const int Block = 4;
+    private readonly byte[] air;
+    private readonly int blocksX, blocksY, blocksZ;
+    private readonly float[] marks, starts;
 
     public string Name { get; }
     public Vec3[] Spawns { get; }
     public (Item Kind, Vec3 Position)[] Items { get; } = [];
+    public int[] Shelves { get; } = [];
     public int CellCount => cells.Length;
 
     private static readonly Lock Gate = new();
@@ -77,6 +82,9 @@ internal sealed class NavMap
         voxelOrigin = new(F(), F(), F());
         (sizeX, sizeY, sizeZ) = (U16(), U16(), U16());
         solid = p;
+        (blocksX, blocksY, blocksZ) = ((sizeX + Block - 1) / Block, (sizeY + Block - 1) / Block, (sizeZ + Block - 1) / Block);
+        air = Air();
+        (marks, starts) = (Marks(0.3f), Marks(0));
 
         (width, depth) = (cells.Max(c => c.X) + 1, cells.Max(c => c.Z) + 1);
         Array.Sort(cells, (a, b) => a.X != b.X ? a.X - b.X : a.Z != b.Z ? a.Z - b.Z : a.Y.CompareTo(b.Y));
@@ -122,6 +130,7 @@ internal sealed class NavMap
                 new(Number(1), Number(2), Number(3))));
         }
         Items = [.. list];
+        Shelves = [.. Enumerable.Range(0, Items.Length).Where(i => Items[i].Kind == Item.SuperWeapon)];
     }
 
     private int Closest(int from, int dx, int dz)
@@ -213,13 +222,21 @@ internal sealed class NavMap
         return to < 0 || at == to;
     }
 
-    public bool Clear(Vec3 a, Vec3 b)
+    public bool Clear(Vec3 a, Vec3 b) { var last = -1; return Clear(a, b, ref last); }
+
+    public bool Clear(Vec3 a, Vec3 b, ref int last)
     {
         var line = b - a;
         var length = line.Length;
-        for (var s = 0.3f; s < length - 0.4f; s += voxel * 0.5f)
+        if (last >= 0)
+            for (var i = Math.Max(0, last - 1); i <= last + 2 && i < marks.Length && marks[i] < length - 0.4f; i++)
+                if (Next(a + line * (marks[i] / length)) == 0) { last = i; return false; }
+        last = -1;
+        for (var i = 0; i < marks.Length && marks[i] < length - 0.4f;)
         {
-            if (Solid(a + line * (s / length))) return false;
+            var next = Next(a + line * (marks[i] / length));
+            if (next == 0) { last = i; return false; }
+            i += next;
         }
         return true;
     }
@@ -228,19 +245,65 @@ internal sealed class NavMap
     {
         var line = b - a;
         var length = line.Length;
-        for (var s = 0f; s < length; s += voxel * 0.5f)
-            if (Solid(a + line * (s / length))) return a + line * (Math.Max(0, s - voxel) / length);
+        for (var i = 0; i < starts.Length && starts[i] < length;)
+        {
+            var next = Next(a + line * (starts[i] / length));
+            if (next == 0) return a + line * (Math.Max(0, starts[i] - voxel) / length);
+            i += next;
+        }
         return null;
     }
 
-    private bool Solid(Vec3 at)
+    private float[] Marks(float from)
+    {
+        var list = new List<float>();
+        for (var s = from; s < 400; s += voxel * 0.5f) list.Add(s);
+        return [.. list];
+    }
+
+    private int Next(Vec3 at)
     {
         var p = at - voxelOrigin;
-        if (p.X < 0 || p.Y < 0 || p.Z < 0) return false;
+        if (p.X < 0 || p.Y < 0 || p.Z < 0) return 1;
         int x = (int)(p.X / voxel), y = (int)(p.Y / voxel), z = (int)(p.Z / voxel);
-        if (x >= sizeX || y >= sizeY || z >= sizeZ) return false;
+        if (x >= sizeX || y >= sizeY || z >= sizeZ) return 1;
+        var free = air[(y / Block * blocksZ + z / Block) * blocksX + x / Block];
+        if (free > 1) return (free - 1) * Block * 2;
+        if (free == 1) return 1;
         var bit = ((long)y * sizeZ + z) * sizeX + x;
-        return (data[solid + (bit >> 3)] >> (int)(bit & 7) & 1) != 0;
+        return (data[solid + (bit >> 3)] >> (int)(bit & 7) & 1) ^ 1;
+    }
+
+    private byte[] Air()
+    {
+        var far = new byte[blocksX * blocksY * blocksZ];
+        Array.Fill(far, (byte)255);
+        for (var i = 0L; i < (long)sizeX * sizeY * sizeZ; i++)
+        {
+            var bits = data[solid + (i >> 3)];
+            if (bits == 0) { i |= 7; continue; }
+            if ((bits >> (int)(i & 7) & 1) == 0) continue;
+            var (x, z, y) = ((int)(i % sizeX), (int)(i / sizeX % sizeZ), (int)(i / sizeX / sizeZ));
+            far[(y / Block * blocksZ + z / Block) * blocksX + x / Block] = 0;
+        }
+        foreach (var way in new[] { 1, -1 })
+            for (var n = 0; n < far.Length; n++)
+            {
+                var i = way > 0 ? n : far.Length - 1 - n;
+                if (far[i] == 0) continue;
+                int x = i % blocksX, z = i / blocksX % blocksZ, y = i / blocksX / blocksZ;
+                int least = far[i];
+                for (var dy = -1; dy <= 1; dy++)
+                    for (var dz = -1; dz <= 1; dz++)
+                        for (var dx = -1; dx <= 1; dx++)
+                        {
+                            if (((dy * 3 + dz) * 3 + dx) * way >= 0) continue;
+                            int u = x + dx, v = y + dy, w = z + dz;
+                            if (u >= 0 && v >= 0 && w >= 0 && u < blocksX && v < blocksY && w < blocksZ) least = Math.Min(least, far[(v * blocksZ + w) * blocksX + u] + 1);
+                        }
+                far[i] = (byte)Math.Min(least, 255);
+            }
+        return far;
     }
 }
 

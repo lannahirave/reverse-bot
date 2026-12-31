@@ -6,7 +6,7 @@ internal sealed class GameSession : IWorld
     private const uint Hello = 0x8e4edd27, SharedSpawner = 0xd78eee76;
     private const uint UserCmd = 0x254230c3, PlayerJoin = 0xe3bac056, ReadyProgress = 0xdf018130,
         Abilities = 0x897b0af8, AllAbilities = 0x7aba442e, Ability = 0x1ca3d497, ModeSync = 0xe0c614c0, CountDown = 0xe61fc851,
-        CountDownEnd = 0x48c145a4, Dead = 0x91db2cbb, HostLeft = 0x2ea2d06e, HostLeftReply = 0x4969a8b7,
+        CountDownEnd = 0x48c145a4, Dead = 0x91db2cbb, Kill = 0x0e39446d, HostLeft = 0x2ea2d06e, HostLeftReply = 0x4969a8b7,
         PrivateReady = 0xc3b96aff, SelectSurvivor = 0x561e7170, AskStage = 0xa70f4ee6, Stage = 0x3ca5c326, StartGame = 0x2f33dcc5,
         DataCheck = 0x391c5c75, Damage = 0xb9ad9f50, FinalState = 0xf67ef985, ResultState = 0x56ca99c3;
     private const uint ItemManager = 0x87f9b06b, ItemChanged = 0x0757b96e, ItemTaken = 0xa2149808, ItemFull = 0x186e10ad,
@@ -15,7 +15,7 @@ internal sealed class GameSession : IWorld
     private readonly Dictionary<(long Slot, long Tag), int> addOns = [];
     private readonly Dictionary<uint, long> healedAt = [];
     private const long VirusCapsule = 349, GreenHerb = 2, RifleAmmo = 0x1000002, AmmoBox = 0x1000032;
-    private const int SlotCount = 32, HeavyReaction = 3002, DeathReaction = 5000;
+    private const int SlotCount = 32, DeathReaction = 5000;
     private static readonly HashSet<long> DeathStates = [
         0x2531aaeb, 0x42c5e022, 0x0d6814b6, 0xa4dbc2fe, 0x850a2cdd, 0x8fd66ee4, 0xa38de80a, 0xa5049cb2, 0x325d667c, 0x536e071b, 0x9fcd3ad5
     ];
@@ -56,6 +56,7 @@ internal sealed class GameSession : IWorld
     private readonly uint itemTarget;
     private readonly Dictionary<int, int> items = [];
     private const uint LandmineShell = 3, LandmineWeapon = 0x9200;
+    private readonly HashSet<int> played = [], killed = [];
     private readonly List<Mine> mines = [];
     private (long Slot, long At) blast = (-1, 0);
 
@@ -96,7 +97,9 @@ internal sealed class GameSession : IWorld
     public event Action<int>? Armed;
     public event Action<int>? Health, Reserve;
     public event Action<bool, bool, int>? Magazine;
-    public event Action<Vec3, bool>? Staggered;
+    public event Action<Vec3, int>? Staggered;
+    public event Action<Stun>? Struck;
+    public Scoreboard Board { get; } = new();
     public event Action? MatchOver;
 
     public event Action<byte, byte[]>? Queued;
@@ -155,6 +158,9 @@ internal sealed class GameSession : IWorld
         healedAt.Clear();
         items.Clear();
         mines.Clear();
+        Board.Clear();
+        played.Clear();
+        killed.Clear();
         Own = null;
         inLobby = true;
         MatchOver?.Invoke();
@@ -389,6 +395,7 @@ internal sealed class GameSession : IWorld
         actor.Base = actor.Position;
         foreach (var old in actors.Values.Where(a => a.Slot == slot).ToArray()) actors.Remove(old.ObjectId);
         actors[actor.ObjectId] = actor;
+        if (!played.Add(slot) && !killed.Remove(slot)) Board.Died(slot);
         log($"slot {slot} spawned as {Path.GetFileNameWithoutExtension(prefab)} at {actor.Position}, protected for {(actor.ProtectedUntil - now) / 1000} s");
         if (slot != index) return;
         Own = actor;
@@ -431,7 +438,7 @@ internal sealed class GameSession : IWorld
             if (elapsed is > 0 and < 1000) actor.Velocity = (p - actor.Position) * (1000f / elapsed) * 0.5f + actor.Velocity * 0.5f;
             else if (elapsed >= 1000) actor.Velocity = default;
             if (actor.Velocity.Length > 12) actor.Velocity = default;
-            (actor.Position, actor.MovedAt) = (p, now);
+            actor.Moved(p, now);
             break;
         }
         Laid(actor, v);
@@ -510,12 +517,19 @@ internal sealed class GameSession : IWorld
         else if (target == Events && message is FinalState or ResultState && finished.Add(message))
         {
             if (message == ResultState) (Fighting, resultsAt) = (false, now);
-            log(message == FinalState ? "the last minute starts" : "the host shows the results");
+            log(message == FinalState ? "the last minute starts" : $"the host shows the results; by our count {Board.Score(index)} points, place {Board.Place(index) + 1}");
             After(200, Synchronize);
             After(450, Synchronize);
             if (message == ResultState) After(1900, Synchronize);
         }
         else if (target == Events && message == Dead) Death(v);
+        else if (target == Events && message == Kill)
+        {
+            var (by, whom) = ((int)Arg(0), (int)Arg(1));
+            if (by < 0 || whom < 0 || by == whom) return;
+            killed.Add(whom);
+            Board.Killed(by, actors.Values.FirstOrDefault(a => a.Slot == by) is { Creature: true } beast ? Form.Of(beast.Prefab).Rank : 0, whom);
+        }
         else if (message == Damage && v.Length > 7 && v[2] is long damage && v[6] is long attacker && v[7] is long victim)
         {
             if (actors.Values.FirstOrDefault(a => a.Slot == victim && a.Alive) is { } hurt && !hurt.Protected(now)) hurt.Taken += (int)damage;
@@ -560,7 +574,10 @@ internal sealed class GameSession : IWorld
     {
         switch (message)
         {
-            case OwnDamage when arg(3) >= 0: Health?.Invoke((int)arg(3)); break;
+            case OwnDamage when arg(3) >= 0:
+                Health?.Invoke((int)arg(3));
+                if (arg(3) > 0 && Stun.Of(arg(0), v.Length > 4 ? Number(v[4]) : 0) is { } stun) Struck?.Invoke(stun);
+                break;
             case AdjustAmmo when (arg(0) & 0xffff) is var type && (type == Who.Primary.Type || type == Who.Sidearm.Type):
                 var (word, exact) = (arg(0), (arg(0) & 0x20000) != 0);
                 Magazine?.Invoke(type == Who.Sidearm.Type, exact, (int)(word >> 24) * (exact || (word & 0x10000) != 0 ? 1 : -1));
@@ -569,7 +586,7 @@ internal sealed class GameSession : IWorld
                 if (arg(0) == RifleAmmo) Reserve?.Invoke((int)arg(1));
                 break;
             case Reaction when arg(3) < DeathReaction && v.Length > 2 && v[2] is byte[] { Length: >= 12 } place:
-                Staggered?.Invoke(new(BitConverter.ToSingle(place, 0), BitConverter.ToSingle(place, 4), BitConverter.ToSingle(place, 8)), arg(3) >= HeavyReaction);
+                Staggered?.Invoke(new(BitConverter.ToSingle(place, 0), BitConverter.ToSingle(place, 4), BitConverter.ToSingle(place, 8)), Stun.OfCreature(arg(3), Form.Of(Own!.Prefab).Name));
                 break;
         }
     }
@@ -585,7 +602,7 @@ internal sealed class GameSession : IWorld
             case 3:
                 phaseThreeAt = now;
                 After(180, () => Rpc(Session, Abilities, index,
-                    Who.Coins.Select((c, i) => (object?)new object?[] { Ability, (int)c.Kind, c.Level, 1, i }).ToArray()));
+                    Who.Coins.Select((c, i) => (object?)new object?[] { Ability, (int)c.Kind, c.Level, (int)index, i }).ToArray()));
                 break;
             case 4:
                 After(190, () => Progress(4));

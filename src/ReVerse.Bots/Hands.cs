@@ -36,8 +36,8 @@ internal sealed class Hands(Skill skill, Random random)
     private const uint HeavySlot = 0x300;
     private const int HeavyBack = 860;
     private long heavyShot = -1;
-    private Heavy? heavyNext;
-    private bool heavyOld;
+    private Heavy? spare;
+    private long held;
     private bool heavyGone;
     private const int RushTime = 2000;
     public const float RushSpeed = 5.6f;
@@ -87,6 +87,7 @@ internal sealed class Hands(Skill skill, Random random)
     }
     public Gun Gun => HeavyOut ? Heavy!.Gun : Dual ? who.Sidearm with { Ideal = 9, Far = 22 } : Sidearm || Dart ? who.Sidearm : who.Primary;
     public ushort Skills => Dual ? DualBit : (ushort)(Bits(0) | Bits(1) << 4 | (stanceMark ? 0x20 : 0) | (clock < heatUntil ? HeatBit : 0));
+    private const int ToughDraw = 600;
     private int Bits(int slot)
     {
         var s = slot == 0 ? who.First : who.Second;
@@ -97,6 +98,7 @@ internal sealed class Hands(Skill skill, Random random)
         };
         if (usedAt[slot] < 0) return 0;
         var ms = clock - usedAt[slot];
+        if (s.Kind == SkillKind.Armor) return ms >= who.ToughTime ? 0 : ms < ToughDraw ? 1 : 3;
         foreach (var (time, bits) in s.Word)
             if (ms < time) return bits; else ms -= time;
         return 0;
@@ -120,7 +122,7 @@ internal sealed class Hands(Skill skill, Random random)
         (usedAt[0], usedAt[1], stanceUntil, darts, rushUntil, thrown, Shell, clock) = (-1, -1, 0, Darts.None, 0, 0, 0, now);
         (stanceAt, stanceMark, heatUntil, dartHit) = (-1, false, 0, false);
         (Burst, dodgeLoads) = (0, false);
-        (Heavy, heavyNext, heavyOld, HeavyOut, heavyShot, heavyGone) = (null, null, false, false, -1, false);
+        (Heavy, spare, HeavyOut, heavyShot, heavyGone, held) = (null, null, false, -1, false, 0);
         (until, nextShot, reloadUntil, dodgedAt, fireId, Trigger, TriggerId) = (0, 0, 0, -100000, 0, Trigger.None, 0);
         (rifle, pistol, Reserve, loading, Sidearm, misses, droppedAt, loadedAt) = (Full, PistolFull, who.Reserve, 0, false, 0, -100000, -100000);
     }
@@ -173,31 +175,34 @@ internal sealed class Hands(Skill skill, Random random)
     }
 
     public Heavy? Heavy { get; private set; }
-    public float Lead(float distance) => 0.1f + (HeavyOut ? Heavy!.Flight(distance) : 0);
+    public float Lead(float distance) => HeavyOut ? 0.1f + Heavy!.Flight(distance) : skill.Sharp && !Dart && !Gun.Flies ? -1 : 0.1f;
     public float Lift(float distance) => HeavyOut && Heavy!.Flight(distance) is var t ? Heavy!.Drop * t * t : 0;
     public bool HeavyOut { get; private set; }
-    public void Arm(Heavy? heavy) => (heavyNext, heavyOld, Heavy) = (heavy, HeavyOut, HeavyOut ? Heavy : heavy);
+    public void Arm(Heavy? heavy) { if (Heavy is null) Heavy = heavy; else spare ??= heavy; }
 
     public bool Swap(bool heavy, long now)
     {
-        if (Heavy is null || heavy == HeavyOut || Dual || Dart || Stance || Trigger != Trigger.None || Dodging(now) || Busy(now) || Reloading(now) || now < changeAt || now - drawnAt < SwitchTime && !heavyOld) return false;
+        if (Heavy is null || heavy == HeavyOut || Dual || Dart || Stance || Trigger != Trigger.None || Dodging(now) || Busy(now) || Reloading(now) || now < changeAt || now - drawnAt < SwitchTime || now < held) return false;
         (HeavyOut, nextShot, drawnAt) = (heavy, Math.Max(nextShot, now + SwitchTime), now);
         Set(Trigger.ChangeWeapon, now + 10);
         return true;
     }
+
+    public void Hold(long until) => held = until;
 
     public void Drop(long now)
     {
         Interrupt(now);
         if (Dodging(now)) (dodgedAt, dodgeLoads) = (now - DodgeTime, false);
         BreakOff(now);
-        if (darts is Darts.Draw or Darts.Load or Darts.Away) { EndDart(now); (darts, dartAt) = (Darts.None, 0); }
+        blowUntil = Math.Min(blowUntil, now);
         if (Trigger != Trigger.None) Release();
+        if (darts is Darts.Draw or Darts.Load or Darts.Away) { EndDart(now); (darts, dartAt) = (Darts.None, 0); }
     }
 
     private void BreakOff(long now)
     {
-        if (now < skillBusy) for (var i = 0; i < 2; i++) if (usedAt[i] >= 0 && now - usedAt[i] < (i == 0 ? who.First : who.Second).Busy) usedAt[i] = -1;
+        if (now < skillBusy) for (var i = 0; i < 2; i++) if (usedAt[i] >= 0 && Skill(i).Kind != SkillKind.Armor && now - usedAt[i] < (i == 0 ? who.First : who.Second).Busy) usedAt[i] = -1;
         (skillBusy, rushUntil) = (Math.Min(skillBusy, now), 0);
         if (Stance) EndStance(now);
     }
@@ -222,8 +227,7 @@ internal sealed class Hands(Skill skill, Random random)
     public void Tick(long now)
     {
         clock = now;
-        if (heavyGone && now > heavyShot) (Heavy, HeavyOut, heavyGone) = (null, false, false);
-        if (heavyOld && (!HeavyOut || !heavyGone && Swap(false, now))) (Heavy, heavyOld) = (heavyNext, false);
+        if (heavyGone && now > heavyShot) (Heavy, spare, HeavyOut, heavyGone) = (spare, null, false, false);
         if (dodgeLoads && !Dodging(now)) (pistol, dodgeLoads) = (PistolFull, false);
         if (loading > 0 && now >= reloadUntil)
         {
@@ -309,7 +313,7 @@ internal sealed class Hands(Skill skill, Random random)
     public bool Shoot(long now)
     {
         var firing = Trigger == Trigger.Attack;
-        if (heavyGone || heavyOld || now < nextShot || now < skillBusy || Reloading(now) || Dodging(now) || Rounds <= (firing ? 1 : 0)) return false;
+        if (heavyGone || now < held || now < nextShot || now < skillBusy || Reloading(now) || Dodging(now) || Rounds <= (firing ? 1 : 0)) return false;
         var spray = Spray;
         var pace = Dual ? DualInterval : Stance ? StanceInterval : SprayInterval;
         if (Trigger != Trigger.None && !(firing && spray)) return false;
@@ -337,7 +341,7 @@ internal sealed class Hands(Skill skill, Random random)
 
     public bool Reload(long now)
     {
-        if (HeavyOut || Dart || Stance || Trigger != Trigger.None || Reloading(now) || Dodging(now) || now < skillBusy || now - drawnAt < SwitchTime || Rounds >= Capacity
+        if (now < held || HeavyOut || Dart || Stance || Trigger != Trigger.None || Reloading(now) || Dodging(now) || now < skillBusy || now - drawnAt < SwitchTime || Rounds >= Capacity
             || !Free && Reserve <= 0) return false;
         (loading, reloadUntil) = (Free ? Capacity - Rounds : Math.Min(Capacity - Rounds, Reserve), now + (Dual ? DualLoad : Gun.Load));
         Set(Trigger.Reload, now + ReloadHold);
@@ -357,7 +361,7 @@ internal sealed class Hands(Skill skill, Random random)
     }
 
     public SurvivorSkill Skill(int slot) => slot == 0 ? who.First : who.Second;
-    public bool SkillReady(int slot, long now) => now >= skillReady[slot] && Trigger is Trigger.None && !Dodging(now) && now >= skillBusy
+    public bool SkillReady(int slot, long now) => now >= skillReady[slot] && now >= held && Trigger is Trigger.None && !Dodging(now) && now >= skillBusy
         && !Dart && !Stance && !Dual && !HeavyOut && (!Reloading(now) || Skill(slot).Kind == SkillKind.Stance)
         && Skill(slot).Kind switch { SkillKind.Dart => now - drawnAt > SwitchTime, SkillKind.Stance => !Sidearm,
             SkillKind.Hook => !Sidearm && rifle > 0, _ => true };
@@ -367,7 +371,8 @@ internal sealed class Hands(Skill skill, Random random)
     private int version;
     public int SkillVersion(long now) => SkillStarts(now) ? version : 0;
     public bool SkillStarts(long now) => Busy(now) && now == Math.Max(usedAt[0], usedAt[1]);
-    public float Pace(long now) => Doing(now) is not { } s ? 99 : s.Kind is SkillKind.Mine or SkillKind.Deploy && version != 0 ? version == SurvivorSkill.Jogging ? 2.3f : 1.2f : s.Pace;
+    private const float Coughing = 3;
+    public float Pace(long now) => Doing(now) is not { } s ? now < held ? Coughing : 99 : s.Kind is SkillKind.Mine or SkillKind.Deploy && version != 0 ? version == SurvivorSkill.Jogging ? 2.3f : 1.2f : s.Pace;
     public SurvivorSkill? Doing(long now) => !Busy(now) ? null : usedAt[0] > usedAt[1] ? who.First : who.Second;
     public bool Placing(long now) => Doing(now) is { Aimed: true };
 
@@ -398,7 +403,7 @@ internal sealed class Hands(Skill skill, Random random)
         (usedAt[slot], version) = (now, s.Version(Jogging));
         if (s.Shell > 0) Shell = (uint)s.Shell << 16 | (uint)++thrown;
         if (s.Kind == SkillKind.Charge) (rushUntil, stanceMark) = (now + RushTime, false);
-        skillReady[slot] = now + s.Busy + SkillRest + who.Recharge(slot) + (s.Kind is SkillKind.Sense or SkillKind.Cloak ? s.Lasts * 1000L : 0);
+        skillReady[slot] = now + s.Busy + SkillRest + who.Recharge(slot) + (s.Kind is SkillKind.Sense or SkillKind.Cloak ? s.Lasts * 1000L : s.Kind == SkillKind.Armor ? who.ToughTime - s.Busy : 0);
         if (s.Damage > 0) blowUntil = now + BlowTime;
         skillBusy = now + s.Busy;
         return true;
@@ -451,7 +456,14 @@ internal sealed class Aim(Skill skill, Random random)
         Look = Angle.Wrap(Look + rate * seconds);
     }
 
-    public static Vec3 Expected(Contact c, float lead = 0.1f) => c.Place + c.Velocity * lead + new Vec3(0, Perception.ChestHeight, 0);
+    public static Vec3 Expected(Contact c, float lead = 0.1f) => (lead < 0 && c.Visible ? c.Shown : c.Place + c.Velocity * Math.Max(0, lead)) + new Vec3(0, Perception.ChestHeight, 0);
+
+    public static Vec3 Expected(Contact c, float lead, Vec3 from)
+    {
+        var chest = Expected(c, lead);
+        var line = chest - from;
+        return lead < 0 && line.Flat is > 2 and < 13 ? chest + Vec3.Along(line.Heading + MathF.PI / 2) * 0.05f : chest;
+    }
 
     public Vec3 Point(Vec3 eye, Contact? target, int burst, long now, float lead = 0.1f, Vec3? place = null, float? lift = null)
     {
@@ -461,7 +473,7 @@ internal sealed class Aim(Skill skill, Random random)
             errorGoal = new((random.NextSingle() - 0.5f) * 2, (random.NextSingle() - 0.5f) * 2, (random.NextSingle() - 0.5f) * 2);
         }
         error += (errorGoal - error) * 0.15f;
-        var line = place is { } spot ? spot - eye : target is null ? Vec3.Along(Look) * 10 : Expected(target, lead) - eye;
+        var line = place is { } spot ? spot - eye : target is null ? Vec3.Along(Look) * 10 : Expected(target, lead, eye) - eye;
         var spread = skill.AimError * Math.Min(1 + burst * 0.12f, 2.5f);
         if (lift is { } up && target is not null) line += new Vec3(0, up, 0);
         else if (place is null && target is { Creature: false, Head: true } && (skill.Ruthless || line.Flat * spread < 0.17f)) line += new Vec3(0, HeadLift, 0);

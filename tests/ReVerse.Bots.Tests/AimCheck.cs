@@ -1,0 +1,73 @@
+namespace ReVerse.Bots;
+
+internal static class AimCheck
+{
+    public static int Run(TextWriter output, string maps)
+    {
+        var failures = 0;
+        void Expect(bool ok, string what) { output.WriteLine($"{(ok ? "ok  " : "FAIL")} {what}"); if (!ok) failures++; }
+        var map = NavMap.LoadAll(maps).First(m => m.Name == "rpd");
+
+        (int Shots, float Seen, float Now) Play(int level, float speed)
+        {
+            var now = 1000L;
+            var session = new GameSession(1, 2, 3, "bot", "account", _ => { }, _ => { });
+            var brain = new Brain(session, [map], level, 1, _ => { });
+            session.Start(now);
+            var host = new GameChannel(data => session.Receive(data, now));
+            void Send(byte op, params object?[] values)
+            {
+                host.Queue(op, (op & 0x10) != 0 ? GamePacking.Literal(Pack.Array(values)) : Pack.Array(values));
+                host.Flush(now);
+            }
+            void Spawn(int slot, Vec3 at) => Send(0x11, NetId.Object("RPF", $"RemoteSlot_{slot:00}"), 11, 1, 1, "Character/Player/Chris/Prefab/PREF_Pl_Chris.pfb",
+                new object?[] { new object?[] { at.X, at.Y, at.Z }, new object?[] { 0, 0, 0, 1 } }, $"obj_RemoteSlot_{slot:00}01_1", "", 0x04d11a42, 1);
+            var places = new Random(1);
+            bool Free(Vec3 from, Vec3 p) => map.Nearest(p, 0.4f) >= 0 && map.Clear(from + new Vec3(0, Perception.EyeHeight, 0), p + new Vec3(0, Perception.ChestHeight, 0));
+            var (place, first, along) = Enumerable.Range(0, 2000).Select(_ => map.Random(places)).SelectMany(s => Enumerable.Range(0, 16).Select(i => (s, s + Vec3.Along(i * MathF.PI / 8) * 7, Vec3.Along(i * MathF.PI / 8 + MathF.PI / 2))))
+                .First(t => Enumerable.Range(-6, 13).All(k => Free(t.s, t.Item2 + t.Item3 * (k / 2f))));
+            var began = now;
+            Vec3 Way(long at)
+            {
+                var gone = Math.Max(0, at - began) / 1000f * speed % 12;
+                return first + along * (gone < 3 ? gone : gone < 9 ? 6 - gone : gone - 12);
+            }
+            Spawn(3, place);
+            Spawn(5, first);
+            Send(0x31, GameSession.Events, 0x48c145a4u);
+            var (id, seen, current) = ((byte)0, new List<float>(), new List<float>());
+            for (var next = now; now < began + 8000 ; now += 8)
+            {
+                if (now >= next)
+                {
+                    var p = Way(now);
+                    ulong Axis(float v) => (ulong)((int)MathF.Round(v * 256) + 0x100000) & 0x1fffff;
+                    if (speed > 0) Send(0x11, NetId.Object("RGO", "obj_RemoteSlot_0501_1"), 74, 1, 23, (long)(Axis(p.X) << 42 | Axis(p.Y) << 21 | Axis(p.Z)), 0x7fe45b01);
+                    next += 100;
+                }
+                if (brain.Think(now) is not { } c) continue;
+                if (c.Trigger == Trigger.Attack && c.TriggerId != id)
+                {
+                    float Beside(Vec3 body) { var ray = c.Aim - c.Eye; var line = body - c.Eye; return MathF.Abs(line.X * ray.Z - line.Z * ray.X) / ray.Flat; }
+                    seen.Add(Beside(Way(now - Actor.Behind)));
+                    current.Add(Beside(Way(now)));
+                }
+                id = c.TriggerId;
+            }
+            seen.Sort();
+            current.Sort();
+            return seen.Count == 0 ? (0, 9, 9) : (seen.Count, seen[seen.Count * 9 / 10], current[current.Count / 2]);
+        }
+
+        foreach (var level in new[] { 3, 4 })
+            foreach (var speed in new[] { 0, 1.3f, 3.7f })
+            {
+                var (shots, seen, current) = Play(level, speed);
+                Expect(shots > 15 && seen < 0.15f && (speed < 3 || current > 0.25f), $"{BotCatalog.Skills[level]}, an enemy at {speed} m/s: {shots} shots, nine in ten within {seen:0.00} m of where it is seen, half of them more than {current:0.00} m from where it is");
+            }
+        var weaker = Play(2, 3.7f);
+        Expect(weaker.Shots > 3 && weaker.Seen > 0.3f, $"Hard, an enemy at 3.7 m/s: {weaker.Shots} shots, as before not where it is seen ({weaker.Seen:0.00} m)");
+        output.WriteLine(failures == 0 ? "AIM CHECK PASS" : $"AIM CHECK FAIL: {failures}");
+        return failures == 0 ? 0 : 1;
+    }
+}

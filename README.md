@@ -80,7 +80,7 @@ dotnet run --project tests/ReVerse.Bots.Tests -c Release
 ```
 
 The tests check the connection, walk routes on every map and simulate matches with every skill level and character. They need
-neither a server nor the game. A change to the lobby or the connection should also be tried in a real lobby.
+neither a server nor the game. With `-- --score` they print the points per match for every level instead. A change to the lobby or the connection should also be tried in a real lobby.
 
 A release is made by pushing a tag such as `v1.0.0`.
 

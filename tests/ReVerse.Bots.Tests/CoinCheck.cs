@@ -25,6 +25,36 @@ internal static class CoinCheck
             output.WriteLine($"FAIL coins of {who.Name}: {string.Join(", ", who.Coins)}");
         }
         output.WriteLine($"{(bad == 0 ? "PASS" : "FAIL")} coins: {Survivor.All.Length - bad} of {Survivor.All.Length} characters");
+        foreach (var member in new byte[] { 1, 2, 5, 6, 14 })
+        {
+            var sent = Sent(member);
+            var coins = sent is { Length: 4 } && sent[3] is object?[] list ? list.OfType<object?[]>().ToArray() : [];
+            var right = sent is { Length: 4 } && sent[2] is long to && to == member && coins.Length == 7
+                && coins.Select((c, i) => c.Length == 5 && c[3] is long whose && whose == member && c[4] is long place && place == i).All(ok => ok);
+            output.WriteLine($"{(right ? "PASS" : "FAIL")} member {member} sends its coins for member {string.Join(", ", coins.Select(c => c[3]).Distinct())}");
+            if (!right) bad++;
+        }
         return bad == 0 ? 0 : 1;
+    }
+
+    private static object?[]? Sent(byte member)
+    {
+        const uint ReadyProgress = 0xdf018130, Abilities = 0x897b0af8;
+        object?[]? found = null;
+        var now = 1000L;
+        var fromBot = new GameChannel(_ => { });
+        fromBot.Message += (op, body) =>
+        {
+            var p = 0;
+            if ((op & 0x40) != 0 || Pack.Read(body, ref p) is not object?[] v) return;
+            if (v.Length > 0 && v[0] is object?[]) v = v[1..];
+            if (v.Length > 1 && v[1] is long message && message == Abilities) found = v;
+        };
+        var session = new GameSession(1, 2, member, "bot", "account", fromBot.Receive, _ => { });
+        session.Start(now);
+        var host = new GameChannel(data => session.Receive(data, now));
+        host.Queue(0x31, GamePacking.Literal(Pack.Array([GameSession.Session, ReadyProgress, 3, 0])));
+        for (var end = now + 2000; now < end && found is null; now += 16) { host.Flush(now); session.Tick(now); }
+        return found;
     }
 }

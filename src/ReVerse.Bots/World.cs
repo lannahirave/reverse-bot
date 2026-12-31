@@ -8,9 +8,36 @@ internal sealed class Actor
     public uint ObjectId { get; init; }
     public float Heading { get; set; }
     public uint Shell { get; set; }
-    public bool Creature => Prefab.Contains("/BOW/");
+    public bool Creature => creature ??= Prefab.Contains("/BOW/");
+    private bool? creature;
+    private int usual;
     public Vec3 Position { get; set; }
     public Vec3 Velocity { get; set; }
+
+    public const int Behind = 130;
+    private readonly (long At, Vec3 Place)[] track = new (long, Vec3)[8];
+    private int tracked;
+
+    public void Moved(Vec3 place, long now)
+    {
+        if (tracked == 0 || now - MovedAt > 150) track[tracked++ % track.Length] = (Math.Max(MovedAt, now - 100), Position);
+        track[tracked++ % track.Length] = (now, place);
+        (Position, MovedAt) = (place, now);
+    }
+
+    public Vec3 Seen(long now)
+    {
+        var at = now - Behind;
+        for (var i = tracked - 1; i >= Math.Max(0, tracked - track.Length); i--)
+        {
+            var (since, place) = track[i % track.Length];
+            if (since > at) continue;
+            if (i == tracked - 1) return place;
+            var (until, next) = track[(i + 1) % track.Length];
+            return until <= since ? next : place + (next - place) * ((at - since) / (float)(until - since));
+        }
+        return tracked == 0 ? Position : track[Math.Max(0, tracked - track.Length) % track.Length].Place;
+    }
     public Vec3 Base { get; set; }
     public long MovedAt { get; set; }
     public long SpawnedAt { get; init; }
@@ -21,7 +48,7 @@ internal sealed class Actor
     public int Taken { get; set; }
     public int Tougher { get; init; }
     public int MaxHealth => Usual * (100 + Tougher) / 100;
-    private int Usual => Creature ? Form.Of(Prefab).Health
+    private int Usual => usual != 0 ? usual : usual = Creature ? Form.Of(Prefab).Health
         : new[] { "Leon", "Claire", "Umber", "Lobo" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 600
         : new[] { "Hunk", "Howl" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 550 : 500;
 }
@@ -48,6 +75,8 @@ internal interface IWorld
     IReadOnlyDictionary<int, int> Items { get; }
     const int FakeVirus = 6;
 
+    Scoreboard Board { get; }
+
     IReadOnlyList<Mine> Mines { get; }
 
     event Action<Actor>? Spawned;
@@ -58,7 +87,8 @@ internal interface IWorld
     event Action<int>? Health;
     event Action<bool, bool, int>? Magazine;
     event Action<int>? Reserve;
-    event Action<Vec3, bool>? Staggered;
+    event Action<Vec3, int>? Staggered;
+    event Action<Stun>? Struck;
     event Action? MatchOver;
 }
 
