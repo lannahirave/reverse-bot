@@ -80,6 +80,7 @@ internal sealed partial class Arena
         public uint Shell, ShellBefore;
         public long StanceAt = -1, DartAt, RunUntil;
         public long AimedUntil, HookUntil, DecoyAt = -1;
+        public long HeldFrom, HeldAt = -100000;
         public int DecoySpot;
         public int Darts, DartHits;
         public bool Loading;
@@ -299,9 +300,9 @@ internal sealed partial class Arena
         }
         var state = m.Brain.State;
         m.States[state] = m.States.GetValueOrDefault(state) + now - m.SentAt;
-        if (m.Goal == Goal.Reload && m.Brain.Goal.Goal != Goal.Reload) m.StillSince = now;
+        if (m.Goal == Goal.Reload && m.Brain.Goal.Goal != Goal.Reload) m.StillSince = Math.Max(m.StillSince, now);
         m.Goal = m.Brain.Goal.Goal;
-        if ((c.Position - m.Still).Flat > 0.5f || now < 2000) (m.Still, m.StillSince) = (c.Position, now);
+        if ((c.Position - m.Still).Flat > 0.5f || now < 2000) (m.Still, m.StillSince) = (c.Position, Math.Max(m.StillSince, now));
         else if (now - m.StillSince > (m.Form is not null || m.Brain.Goal.Goal == Goal.Reload ? 8000 : 4000)) { Fault("stands around", m, $"goal {m.Brain.Goal.Goal} {m.Brain.Goal.Spot}, {m.Brain.Motor}"); m.StillSince = now; }
 
         if (m.Form is { } form)
@@ -788,6 +789,7 @@ internal sealed partial class Arena
     private void Creature(Member m, UserCommand c, Form form)
     {
         m.Command = c;
+        if (c.Hold) { if (now - m.HeldAt > 200) m.HeldFrom = now; m.HeldAt = now; }
         m.Energy = Math.Min(100, m.Energy + (now - m.EnergyAt) / 1000f * form.Energy);
         m.EnergyAt = now;
         if (now - m.BornAt > 120000) { Kill(null, m); return; }
@@ -832,14 +834,13 @@ internal sealed partial class Arena
             timers.Add((m.BusyUntil, () => { if (m.Life == life && m.Own is { Alive: true } && m.Action == action && m.Raised > 0) Fault("raises the launcher and does not fire", m, a.Name); }));
             return;
         }
+        if (a.Lobbed) { Lob(m, c, a); return; }
         var enraged = m.UsedAt.Any(u => u.Key.Use == Use.Boost && now - u.Value < 10000);
         var gauge = Math.Min(1, (now - m.BornAt) / 30000f);
         var blast = 600 * (gauge < 0.28f ? 0.35f + 0.36f * gauge : gauge < 0.7f ? 0.45f + 0.476f * (gauge - 0.28f) : 0.65f + 1.167f * (gauge - 0.7f)) * (enraged ? 1.5f : 1);
         timers.Add((now + (a.Use == Use.Explode ? 300 : a.Use == Use.Leap ? a.Impact : 380), () =>
         {
             if (m.Life != life || m.Own is not { Alive: true } || a.Use != Use.Explode && (m.Action != action || now < m.DazedUntil)) return;
-            var ray = m.Command!.Aim - m.Command.Eye;
-            if (a.Flight > 0 && !m.Command.Hold) { Fault("throws without aiming", m, a.Name); return; }
             foreach (var o in members)
             {
                 if (o == m || o.Own is not { Alive: true } || now < o.SafeUntil) continue;
@@ -849,15 +850,32 @@ internal sealed partial class Arena
                 {
                     Use.Boost => false,
                     Use.Explode => line.Flat < 2.3f,
-                    Use.Shot => line.Flat < a.Far && (ray.Flat < 0.01f ? 9 : MathF.Abs(Angle.Wrap((line + o.Own.Velocity * (line.Flat / a.Flight)).Heading - ray.Heading))) * line.Flat < 1.3f && Perception.CanSee(map, m.Last, o.Last),
                     Use.Wave => line.Flat < a.Far && off < 0.35f && Perception.CanSee(map, m.Last, o.Last),
                     Use.Leap => line.Flat < 2.2f,
                     _ => line.Flat < 1.9f && off < 0.9f
                 } && MathF.Abs(line.Y) < 2;
                 if (verbose && a.Use == Use.Combo) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {a.Name} at {o.OwnSlot}: {line.Flat:0.0} m, off {off:0.0}, up {line.Y:0.0}, {(hit ? "hit" : "miss")}");
-                if (hit) { m.Count(a.Flight > 0 ? a.Name + " hits" : "melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? form.Rank == 1 ? 148 : 120 : a.Use == Use.Explode ? (int)blast : 200, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0); }
+                if (hit) { m.Count("melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? form.Rank == 1 ? 148 : 120 : a.Use == Use.Explode ? (int)blast : 200, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0); }
             }
             if (a.Use == Use.Explode) { m.Count($"explosions that hit {members.Count(o => o != m && (o.Last - m.Last).Flat < 2.3f && o.Own is not null && o.SafeUntil <= now)}"); Kill(null, m); }
+        }));
+    }
+
+    private void Lob(Member m, UserCommand c, Ability a)
+    {
+        if (!c.Hold) Fault("throws without aiming", m, a.Name);
+        var held = c.Hold && now - m.HeldFrom >= 200;
+        var (from, to) = (m.Last, held ? c.Aim : m.Last + Vec3.Along(c.Facing) * 2.6f);
+        if (!held) m.Count(a.Name + " along the body");
+        var close = held && (to - from).Flat < 1.5f;
+        if (close) to = from + Vec3.Along((to - from).Heading) * 4.5f;
+        if (map.Hit(from + new Vec3(0, Perception.EyeHeight, 0), to) is { } wall) to = wall;
+        timers.Add((now + 40 + (long)((to - from).Flat / a.Flight * 1000), () =>
+        {
+            var caught = members.Where(o => o != m && o.Own is { Alive: true } && now >= o.SafeUntil && (o.Last - to).Flat < 2.2f && MathF.Abs(o.Last.Y - to.Y) < 2
+                && map.Clear(to + new Vec3(0, 0.3f, 0), o.Last + new Vec3(0, 1, 0))).ToArray();
+            foreach (var o in caught) Damage(m, o, (o.Last - to).Flat < 1.5f ? 100 : 50, false);
+            m.Count(caught.Length > 0 ? a.Name + " hits" : a.Name + " misses");
         }));
     }
 

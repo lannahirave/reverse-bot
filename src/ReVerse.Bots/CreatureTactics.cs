@@ -10,6 +10,7 @@ internal sealed record Ability(string Name, ushort Bit, Use Use, int Time, float
     public float Flight { get; init; }
     public float Blast { get; init; }
     public int Launch { get; init; }
+    public bool Lobbed { get; init; }
     public bool Walking { get; init; }
     public int Jogging { get; init; }
     public int Chain { get; init; }
@@ -32,7 +33,7 @@ internal sealed record Form(string Name, float Speed, int StartTime, int Health,
             new("explosion", 0x20, Use.Explode, 3200, 0, 2.0f, 3.2f, 0, 0, 0, 0)),
         new("HunterGamma", 4.6f, 750, 2000, 10, 3.2f,
             new("claws", 4, Use.Combo, 1080, 0, 1.8f, 0.6f, 0, 0, 1.5f, 60),
-            new("acid", 0x10, Use.Shot, 700, 0, 15, 0.6f, 25, 800, 0, 85) { Walking = true, Flight = 18 },
+            new("acid", 0x10, Use.Shot, 700, 1.5f, 8, 0.25f, 25, 800, 0, 85) { Walking = true, Flight = 18, Lobbed = true },
             new("grab", 0x20, Use.Strike, 1900, 0, 2.0f, 0.6f, 40, 1000, 0.9f, 72) { Grab = 300 }),
         new("JackBaker", 4.2f, 750, 2400, 10, 3.0f,
             new("shears", 4, Use.Combo, 1200, 0, 1.9f, 0.6f, 0, 0, 1.5f, 60) { Jogging = 1030, Idle = 1340 },
@@ -62,7 +63,7 @@ internal sealed record Form(string Name, float Speed, int StartTime, int Health,
 
 internal sealed class CreatureTactics(Perception perception, Motor motor, Aim aim, Gait gait, Skill skill, Random random, Action<string> log)
 {
-    private const int TransformTime = 1500, LifeTime = 120000, NextLunge = 750, Enraged = 10000, FollowTime = 2500;
+    private const int Steady = 500, TransformTime = 1500, LifeTime = 120000, NextLunge = 750, Enraged = 10000, FollowTime = 2500;
     private const float EnragedSpeed = 1.3f, Far = 30, Weak = 0.35f, LastFifth = 0.2f, Better = 1;
     private const float MaxEnergy = 100, NextTravel = 1.2f;
     private readonly Dictionary<Ability, long> usedAt = [];
@@ -82,16 +83,20 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
     private Ability? opened;
     private int openedOn;
     private long openedAt;
+    private Contact? watched;
+    private long watchedAt;
     private float full = 1;
 
     public Form Form { get; private set; } = Form.Of("");
     public string State { get; private set; } = "";
     public bool Acting => gait.Acting;
     public float SpeedRate => gait.Acting && acting?.Use == Use.Explode ? 0.508f : 1;
-    public Contact? Victim => acting is not null ? victim : null;
+    public Contact? Victim => acting is not null ? victim : watched;
     public bool Aiming => acting is { Flight: > 0 } || Victim is not null;
-    public float Lead => acting is { Flight: > 0 } a && victim is { } v ? 0.1f + (v.Place - motor.Position).Flat / a.Flight : 0.1f;
-    public Vec3? Mark => acting is { Blast: > 0 } a && victim is { } v ? Aimed(a, v) : null;
+    private Ability? Lob => Form.Abilities.FirstOrDefault(a => a.Lobbed);
+    private Ability? Thrown => acting ?? (watched is null ? null : Lob);
+    public float Lead => Thrown is { Flight: > 0 } a && Victim is { } v ? 0.1f + (v.Place - motor.Position).Flat / a.Flight : 0.1f;
+    public Vec3? Mark => Victim is not { } v ? null : Thrown is { Blast: > 0 } a ? Aimed(a, v) : Thrown is { Lobbed: true } ? Splash.At(motor.Map, motor.Position + new Vec3(0, Eye, 0), Splash.Ahead(motor.Map, v, Lead), 0) : null;
     private Vec3? Aimed(Ability a, Contact c) => Splash.At(motor.Map, motor.Position + new Vec3(0, Eye, 0),
         Splash.Ahead(motor.Map, c, 0.1f + (c.Place - motor.Position).Flat / a.Flight), a.Blast);
     public const float Eye = 1.8f;
@@ -103,7 +108,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         full = self.MaxHealth;
         (energy, taken, acting, victim, spawnedAt, patrolling, sideUntil, readyAt) = (MaxEnergy, 0, null, null, now, false, 0, 0);
         (hurtAt, boostedUntil) = (-100000, 0);
-        (opened, openedAt, prize, prizeAt) = (null, -100000, null, now);
+        (opened, openedAt, prize, prizeAt, watched) = (null, -100000, null, now, null);
         usedAt.Clear();
         gait.Reset();
     }
@@ -122,8 +127,8 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         struck |= damage > 0 && slot == caught?.Slot;
     }
     public void Stolen(int slot) => struck &= slot != caught?.Slot;
-    public void Stop() { (acting, victim, sideUntil) = (null, null, 0); gait.Reset(); }
-    public void Interrupt() { (acting, sideUntil, readyAt) = (null, 0, 0); gait.Reset(); }
+    public void Stop() { (acting, victim, watched, sideUntil) = (null, null, null, 0); gait.Reset(); }
+    public void Interrupt() { (acting, watched, sideUntil, readyAt) = (null, null, 0, 0); gait.Reset(); }
 
     public Order Run(Choice choice, long now, float seconds, ref float facing)
     {
@@ -161,6 +166,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
             if (prize is not null && perception.Get(prize.Actor.Slot) == prize)
                 choice = new(prize.Visible || now - prize.SeenAt < 900 && prize.Blur == 0 ? Goal.Fight : Goal.Hunt, choice.Score, prize);
         }
+        Watch(choice.Goal == Goal.Fight && choice.Contact is { Visible: true } seen ? seen : null, now);
         var order = choice.Goal switch { Goal.Fight => Fight(choice.Contact!, now, seconds, facing), Goal.Hunt => Hunt(choice.Contact!, now), _ => Patrol(now) };
         if (gait.Acting) return default;
 
@@ -253,6 +259,12 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         return true;
     }
 
+    private void Watch(Contact? c, long now)
+    {
+        if (c is not null && (Lob is not { } lob || (c.Place - motor.Position).Flat > lob.Far + 4)) c = null;
+        if (c != watched) (watched, watchedAt) = (c, now);
+    }
+
     private Order Fight(Contact c, long now, float seconds, float facing)
     {
         State = "chasing";
@@ -266,7 +278,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
             var finisher = c.Creature || c.Left == 0 ? null : Form.Abilities.FirstOrDefault(a => a.Grab > 0 && c.Left <= a.Grab);
             foreach (var a in Form.Abilities)
             {
-                if (energy < a.Cost || now - usedAt.GetValueOrDefault(a, -100000) < a.Again) continue;
+                if (energy < a.Cost || now - usedAt.GetValueOrDefault(a, -100000) < a.Again || a.Lobbed && (watched != c || now - watchedAt < Steady)) continue;
                 if (finisher is not null && a == finisher && risky) continue;
                 if (finisher is not null && !risky && a != finisher && a.Cost > 0 && energy - a.Cost < finisher.Cost) continue;
                 var follows = a.Grab > 0 && opened is not null && openedOn == c.Actor.Slot && now - openedAt < FollowTime && !risky;
