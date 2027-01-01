@@ -21,6 +21,10 @@ internal sealed record Ability(string Name, ushort Bit, Use Use, int Time, float
     public float Reach => Travel * (1 - MathF.Pow(1 - Math.Min(1, Impact / (float)Lunge), 2)) + 1.3f;
     public int Damage { get; init; }
     public int Grab { get; init; }
+    public int Execution { get; init; }
+    public int Guarded { get => Math.Max(guarded, Execution); init => guarded = value; }
+    private readonly int guarded;
+    public int Weapon { get; init; }
     public int Again => Cooldown == 0 ? 0 : Time + Cooldown;
 }
 
@@ -35,28 +39,30 @@ internal sealed record Form(string Name, float Speed, int StartTime, int Health,
         new("HunterGamma", 4.6f, 750, 2000, 10, 3.2f,
             new("claws", 4, Use.Combo, 1080, 0, 1.8f, 0.6f, 0, 0, 1.5f, 60) { Damage = 120 },
             new("acid", 0x10, Use.Shot, 700, 1.5f, 8, 0.25f, 25, 800, 0, 85) { Walking = true, Flight = 18, Lobbed = true, Damage = 100 },
-            new("grab", 0x20, Use.Strike, 1900, 0, 2.0f, 0.6f, 40, 1000, 0.9f, 72) { Grab = 300 }),
+            new("grab", 0x20, Use.Strike, 1900, 0, 2.0f, 0.6f, 40, 1000, 0.9f, 72) { Grab = 300, Execution = 3550, Guarded = 4500, Weapon = 0x18307 }),
         new("JackBaker", 4.2f, 750, 2400, 10, 3.0f,
             new("shears", 4, Use.Combo, 1200, 0, 1.9f, 0.6f, 0, 0, 1.5f, 60) { Jogging = 1030, Idle = 1340, Damage = 140 },
             new("whirl", 0x10, Use.Strike, 2180, 0, 7, 0.6f, 50, 500, 7.2f, 82) { Lunge = 2100, Damage = 300 },
-            new("punch", 0x20, Use.Strike, 1640, 0, 3.2f, 0.6f, 40, 1000, 2.9f, 72) { Grab = 400 }),
+            new("punch", 0x20, Use.Strike, 1640, 0, 3.2f, 0.6f, 40, 1000, 2.9f, 72) { Grab = 400, Execution = 5250, Weapon = 0x1830d }),
         new("Lycan", 5.0f, 700, 1900, 10, 3.6f,
             new("claws", 4, Use.Combo, 1170, 0, 1.8f, 0.6f, 0, 0, 1.5f, 60) { Damage = 130 },
-            new("pounce", 0x20, Use.Leap, 1300, 2.5f, 5.5f, 0.2f, 50, 1000, 4, 74) { Lunge = 1000, Grab = 200 }),
+            new("pounce", 0x20, Use.Leap, 1300, 2.5f, 5.5f, 0.2f, 50, 1000, 4, 74) { Lunge = 1000, Grab = 200, Execution = 6550, Weapon = 0x18310 }),
         new("Nemesis", 4.2f, 800, 2800, 8, 2.4f,
             new("fists", 4, Use.Combo, 1020, 0, 2.1f, 0.6f, 0, 0, 1.8f, 60) { Jogging = 930, Chain = 740, Damage = 270 },
             new("rocket", 0x10, Use.Shot, 2250, 4, 25, 0.5f, 50, 1000, 0, 95) { Second = 500, Flight = 22, Blast = 4, Launch = 1600 },
-            new("tentacles", 0x20, Use.Wave, 2060, 2, 7, 0.25f, 40, 1000, 0, 70) { Grab = 340 }),
+            new("tentacles", 0x20, Use.Wave, 2060, 2, 7, 0.25f, 40, 1000, 0, 70) { Grab = 340, Execution = 5500 }),
         new("SuperTyrant", 4.8f, 600, 3100, 10, 2.6f,
             new("claws", 4, Use.Combo, 1400, 0, 2.4f, 0.6f, 0, 0, 2.1f, 60) { Jogging = 920, Idle = 1280, Chain = 740, Blows = 3, Last = 1680, Damage = 250 },
             new("dunk", 0x10, Use.Leap, 1200, 0, 5.5f, 0.45f, 30, 500, 4.6f, 85) { Lunge = 900, Idle = 1650, Impact = 750, Damage = 300 },
-            new("rush", 0x20, Use.Rush, RushRun + RushLongest + RushEnd, 5, 14, 0.3f, 50, 1000, 9, 72) { Grab = 480 })
+            new("rush", 0x20, Use.Rush, RushRun + RushLongest + RushEnd, 5, 14, 0.3f, 50, 1000, 9, 72) { Grab = 480, Execution = 5500, Weapon = 0x18304 })
     ];
 
-    public const int RushStep = 1000, RushRun = 2200, RushLongest = 2500, RushEnd = 1750, RushKill = 5600;
+    public const int RushStep = 1000, RushRun = 2200, RushLongest = 2500, RushEnd = 1750;
     public const float RushSpeed = 7.7f, RushBuild = 5.9f;
 
     public int Rank => Name switch { "FatMolded" => 1, "Nemesis" or "SuperTyrant" => 3, _ => 2 };
+
+    public float Floor => Name switch { "FatMolded" => 0.18f, "HunterGamma" => 0.13f, "JackBaker" => 0.11f, "Lycan" => 0.15f, _ => 0.1f };
 
     public static Form Of(string prefab) => All.FirstOrDefault(f => prefab.Contains(f.Name)) ?? All[0];
 }
@@ -75,11 +81,12 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
     private Vec3 patrol;
     private Contact? prize;
     private long prizeAt;
-    private bool patrolling, jogged, blocked, finishing, struck;
+    private bool patrolling, jogged, blocked;
     private Actor? caught;
     private Vec3 runFrom;
     private int blow;
     private long runEnd, runAt, readyAt;
+    private long heldUntil;
     private long boostedUntil;
     private Ability? opened;
     private int openedOn;
@@ -87,6 +94,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
     private Contact? watched;
     private long watchedAt;
     private float full = 1;
+    private Actor? self;
 
     public Form Form { get; private set; } = Form.Of("");
     public string State { get; private set; } = "";
@@ -106,9 +114,10 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
     public void Reset(Actor self, long now)
     {
         Form = Form.Of(self.Prefab);
+        this.self = self;
         full = self.MaxHealth;
         (energy, taken, acting, victim, spawnedAt, patrolling, sideUntil, readyAt) = (MaxEnergy, 0, null, null, now, false, 0, 0);
-        boostedUntil = 0;
+        boostedUntil = heldUntil = 0;
         (opened, openedAt, prize, prizeAt, watched) = (null, -100000, null, now, null);
         usedAt.Clear();
         gait.Reset();
@@ -125,16 +134,23 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         }
         if (acting?.Use != Use.Rush) return;
         if (damage == 0 && runEnd == 0 && now - actedAt >= Form.RushStep - 100) caught ??= perception.Get(slot)?.Actor;
-        struck |= damage > 0 && slot == caught?.Slot;
     }
-    public void Stolen(int slot) => struck &= slot != caught?.Slot;
-    public void Stop() { (acting, victim, watched, sideUntil) = (null, null, null, 0); gait.Reset(); }
-    public void Interrupt() { (acting, watched, sideUntil, readyAt) = (null, null, 0, 0); gait.Reset(); }
+    public void Execute(long now)
+    {
+        (acting, victim, watched, sideUntil, readyAt, State) = (null, null, null, 0, 0, "executing");
+        heldUntil = now + (Form.Abilities.FirstOrDefault(a => a.Grab > 0)?.Execution ?? 0);
+        motor.Halt();
+        gait.Reset();
+    }
+    public void Stop() { (acting, victim, watched, sideUntil, heldUntil) = (null, null, null, 0, 0); gait.Reset(); }
+    public void Interrupt() { (acting, watched, sideUntil, readyAt, heldUntil) = (null, null, 0, 0, 0); gait.Reset(); }
 
     public Order Run(Choice choice, long now, float seconds, ref float facing)
     {
         energy = Math.Min(MaxEnergy, energy + Form.Energy * seconds);
+        if (self is not null) taken = Math.Max(taken, full * (1 - self.Limit(now)));
         if (now - spawnedAt < TransformTime) { State = "transforming"; gait.Walk(false, now, Form.StartTime); return default; }
+        if (now < heldUntil) return default;
 
         if (victim is not null && (!victim.Actor.Alive || perception.Get(victim.Actor.Slot) != victim)) victim = null;
         if (victim is null && acting is { Flight: > 0 })
@@ -240,11 +256,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
                 return new(Vec3.Along(facing), speed, Gain: 20);
             }
         }
-        if (caught is { } prey)
-        {
-            if (!finishing && struck && !prey.Alive && now - runEnd < 1000) { finishing = true; gait.Finish(now + Form.RushKill); }
-            if (finishing || (prey.Position - motor.Position).Flat < 1.1f) { motor.Halt(); return default; }
-        }
+        if (caught is { } prey && (prey.Position - motor.Position).Flat < 1.1f) { motor.Halt(); return default; }
         var rest = 1 - (now - runEnd) / 600f;
         return rest <= 0 || motor.Speed < 0.1f ? default : new(Vec3.Along(facing), 5 * rest, Gain: 1);
     }
@@ -275,7 +287,8 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         {
             Ability? best = null;
             var most = 0f;
-            var risky = Health < Weak && perception.Contacts.Any(o => o != c && o.Visible && (o.Place - motor.Position).Flat < 12);
+            var rushes = Form.Abilities.Any(a => a.Use == Use.Rush);
+            var risky = rushes || Health < Weak && perception.Contacts.Any(o => o != c && o.Visible && (o.Place - motor.Position).Flat < 12);
             var finisher = c.Creature || c.Left == 0 ? null : Form.Abilities.FirstOrDefault(a => a.Grab > 0 && c.Left <= a.Grab);
             var special = Form.Abilities.Any(a => a.Cost > 0 && a.Grab == 0);
             foreach (var a in Form.Abilities)
@@ -312,7 +325,7 @@ internal sealed class CreatureTactics(Perception perception, Motor motor, Aim ai
         if (a.Use == Use.Boost) boostedUntil = now + Enraged;
         (acting, victim, actedAt, usedAt[a]) = (a, c, now, now);
         energy -= a.Cost;
-        (jogged, blow, runEnd, caught, blocked, finishing, struck) = (gait.Walking, 1, 0, null, false, false, false);
+        (jogged, blow, runEnd, caught, blocked) = (gait.Walking, 1, 0, null, false);
         if (!a.Walking) readyAt = now + Math.Max(a.Idle, jogged && a.Jogging > 0 ? a.Jogging : a.Time);
         if (a.Walking) { gait.Tap(a.Bit, now); sideUntil = now + a.Time; }
         else gait.Press(a.Bit, a.Second, jogged && a.Jogging > 0 ? a.Jogging : a.Time, now);

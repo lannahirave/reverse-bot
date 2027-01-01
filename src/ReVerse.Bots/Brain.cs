@@ -50,6 +50,7 @@ internal sealed class Brain
         world.Armed += Armed;
         world.Staggered += Staggered;
         world.Struck += Struck;
+        world.Executing += () => creature.Execute(time);
         world.MatchOver += MatchOver;
     }
 
@@ -97,7 +98,6 @@ internal sealed class Brain
     {
         perception.Hit(time, attacker, victim, motor.Position);
         if (attacker == world.OwnSlot && victim != attacker) { hands.Landed(); creature.Landed(victim, damage, time); }
-        else if (damage > 0) creature.Stolen(victim);
         if (victim != world.OwnSlot) return;
         if (world.Own is { } self && self.Protected(time)) damage = 0;
         health -= damage;

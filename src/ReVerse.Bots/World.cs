@@ -48,6 +48,12 @@ internal sealed class Actor
     public int Taken { get; set; }
     public int Tougher { get; init; }
     public int MaxHealth => Usual * (100 + Tougher) / 100;
+    public int Lasting { get; init; }
+    public int Keeping { get; init; }
+    public float Limit(long now) => !Creature ? 1 : Math.Clamp(1 - (now - SpawnedAt - Prepare) / (Lasting switch { <= 0 => 40000f, 1 => 43000f, 2 => 45000f, _ => 47000f }),
+        Form.Of(Prefab).Floor * (Keeping switch { <= 0 => 1, 1 => 1.5f, 2 => 1.75f, _ => 2 }), 1);
+    private const int Prepare = 1500;
+    public void Fade(long now) { if (Creature) Taken = Math.Max(Taken, MaxHealth - (int)MathF.Ceiling(MaxHealth * Limit(now))); }
     private int Usual => usual != 0 ? usual : usual = Creature ? Form.Of(Prefab).Health
         : new[] { "Leon", "Claire", "Umber", "Lobo" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 600
         : new[] { "Hunk", "Howl" }.Any(n => Prefab.Contains(n, StringComparison.OrdinalIgnoreCase)) ? 550 : 500;
@@ -90,6 +96,7 @@ internal interface IWorld
     event Action<int>? Reserve;
     event Action<Vec3, int>? Staggered;
     event Action<Stun>? Struck;
+    event Action? Executing;
     event Action? MatchOver;
 }
 

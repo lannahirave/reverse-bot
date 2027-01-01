@@ -10,7 +10,7 @@ internal sealed class GameSession : IWorld
         PrivateReady = 0xc3b96aff, SelectSurvivor = 0x561e7170, AskStage = 0xa70f4ee6, Stage = 0x3ca5c326, StartGame = 0x2f33dcc5,
         DataCheck = 0x391c5c75, Damage = 0xb9ad9f50, FinalState = 0xf67ef985, ResultState = 0x56ca99c3;
     private const uint ItemManager = 0x87f9b06b, ItemChanged = 0x0757b96e, ItemTaken = 0xa2149808, ItemFull = 0x186e10ad,
-        SkillStart = 0xf3665dce, OwnDamage = 0x5ce3f41b, AdjustAmmo = 0xee4b8724, ItemCount = 0xf98c2599, Reaction = 0xe86c23b5;
+        SkillStart = 0xf3665dce, OwnDamage = 0x5ce3f41b, AdjustAmmo = 0xee4b8724, ItemCount = 0xf98c2599, Reaction = 0xe86c23b5, Grapple = 0x104755f0;
     private readonly HashSet<long> countedItems = [];
     private const long CreatureGuard = (long)Coin.CreatureShield, HealGuard = (long)Coin.FirstAidShield, HealState = 0x292242cf;
     private readonly Dictionary<(long Slot, long Tag), int> addOns = [];
@@ -103,6 +103,7 @@ internal sealed class GameSession : IWorld
     public event Action<bool, bool, int>? Magazine;
     public event Action<Vec3, int>? Staggered;
     public event Action<Stun>? Struck;
+    public event Action? Executing;
     public Scoreboard Board { get; } = new();
     public event Action? MatchOver;
 
@@ -396,6 +397,7 @@ internal sealed class GameSession : IWorld
             Position = new((float)Number(xyz[0]), (float)Number(xyz[1]), (float)Number(xyz[2])), MovedAt = now, SpawnedAt = now,
             ProtectedUntil = now + Actor.SpawnProtection(prefab.Contains("/BOW/"), addOns.GetValueOrDefault((slot, CreatureGuard))),
             Tougher = Survivor.HealthBonus(prefab.Contains("/BOW/"), addOns.GetValueOrDefault((slot, (int)(prefab.Contains("/BOW/") ? Coin.CreatureHealth : Coin.Health)))),
+            Lasting = addOns.GetValueOrDefault((slot, (int)Coin.CreatureTime)), Keeping = addOns.GetValueOrDefault((slot, (int)Coin.CreatureMinimum)),
             Heading = place is [_, object?[] { Length: 4 } q] ? 2 * MathF.Atan2((float)Number(q[1]), (float)Number(q[3])) : 0
         };
         actor.Base = actor.Position;
@@ -535,11 +537,14 @@ internal sealed class GameSession : IWorld
             var (by, whom) = ((int)Arg(0), (int)Arg(1));
             if (by < 0 || whom < 0 || by == whom) return;
             killed.Add(whom);
-            Board.Killed(by, actors.Values.FirstOrDefault(a => a.Slot == by) is { Creature: true } beast ? Form.Of(beast.Prefab).Rank : 0, whom);
+            var beast = actors.Values.FirstOrDefault(a => a.Slot == by && a.Creature);
+            var grab = beast is null || actors.Values.Any(a => a.Slot == whom && a.Creature) ? null : Form.Of(beast.Prefab).Abilities.FirstOrDefault(a => a.Weapon > 0 && a.Weapon == Arg(4));
+            if (grab is not null) beast!.ProtectedUntil = Math.Max(beast.ProtectedUntil, now + grab.Guarded);
+            Board.Killed(by, beast is null ? 0 : Form.Of(beast.Prefab).Rank, whom, grab is not null);
         }
         else if (message == Damage && v.Length > 7 && v[2] is long damage && v[6] is long attacker && v[7] is long victim)
         {
-            if (actors.Values.FirstOrDefault(a => a.Slot == victim && a.Alive) is { } hurt && !hurt.Protected(now)) hurt.Taken += (int)damage;
+            if (actors.Values.FirstOrDefault(a => a.Slot == victim && a.Alive) is { } hurt && !hurt.Protected(now)) { hurt.Fade(now); hurt.Taken += (int)damage; }
             if (mines.Count > 0 && v.Length > 12 && v[3] is byte[] { Length: >= 12 } at && v[12] is long weapon)
                 Gone(attacker, victim, weapon, new(BitConverter.ToSingle(at, 0), BitConverter.ToSingle(at, 4), BitConverter.ToSingle(at, 8)));
             Hit?.Invoke((int)attacker, (int)victim, (int)damage);
@@ -593,6 +598,7 @@ internal sealed class GameSession : IWorld
                 if (arg(0) == Who.Primary.Ammunition) Reserve?.Invoke((int)arg(1));
                 else if (countedItems.Add(arg(0))) log($"the host counts {arg(1)} of item 0x{arg(0):x} for {Who.Name}");
                 break;
+            case Grapple when arg(1) == 2010: Executing?.Invoke(); break;
             case Reaction when arg(3) < DeathReaction && v.Length > 2 && v[2] is byte[] { Length: >= 12 } place:
                 Staggered?.Invoke(new(BitConverter.ToSingle(place, 0), BitConverter.ToSingle(place, 4), BitConverter.ToSingle(place, 8)), Stun.OfCreature(arg(3), Form.Of(Own!.Prefab).Name));
                 break;

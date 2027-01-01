@@ -88,6 +88,7 @@ internal sealed class Perception(IWorld world, Skill skill, Random random)
         if (beganAt < 0) beganAt = now;
         foreach (var (slot, c) in contacts.ToArray())
         {
+            c.Actor.Fade(now);
             if (!c.Actor.Alive || !world.Actors.Contains(c.Actor)) { contacts.Remove(slot); nextScan = now; continue; }
             if (c.Visible)
             {

@@ -32,6 +32,7 @@ internal sealed partial class Arena
         public event Action<int>? Reserve;
         public event Action<Vec3, int>? Staggered;
         public event Action<Stun>? Struck;
+        public event Action? Executing;
         public event Action? MatchOver { add { } remove { } }
 
         public required Brain Brain { get; set; }
@@ -98,7 +99,7 @@ internal sealed partial class Arena
         public float Looking, Pace;
         public long DazedUntil;
         public bool Tough => Form is null && (Who.First.Kind == SkillKind.Armor && (Skills & 1) != 0 || Who.Second.Kind == SkillKind.Armor && (Skills & 0x10) != 0);
-        public long ThrownAt = -10000, SpawnAt, BornAt, DodgedAt = -10000, BusyUntil, ReloadAt = -1, WalkSince, StillSince, SentAt;
+        public long ThrownAt = -10000, SpawnAt, BornAt, DodgedAt = -10000, BusyUntil, HeldUntil, HeldFor, ReloadAt = -1, WalkSince, StillSince, SentAt;
         public long SafeUntil => arena.now - DodgedAt is >= 280 and < 740 ? DodgedAt + 740 : 0;
         public ushort Word;
         public byte TriggerId;
@@ -121,6 +122,7 @@ internal sealed partial class Arena
         public void Carry(int rounds) => Reserve?.Invoke(rounds);
         public void Throw(Vec3 place, int time) => Staggered?.Invoke(place, time);
         public void Strike(Stun stun) => Struck?.Invoke(stun);
+        public void Execute() => Executing?.Invoke();
     }
 
     private readonly NavMap map;
@@ -277,7 +279,7 @@ internal sealed partial class Arena
         (m.AttackAt, m.Raised, m.EnergyAt, m.Trigger) = (-1, 0, now, Trigger.None);
         m.Action++;
         m.UsedAt.Clear();
-        (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0);
+        (m.Rounds, m.Carried, m.Word, m.TriggerId, m.Fire, m.ReloadAt, m.BusyUntil, m.HeldUntil) = (m.Who.Primary.Magazine, m.Who.Reserve, 0, 0, -1, -1, 0, 0);
         (m.Doing, m.StunnedUntil, m.ReadyAt, m.RiseAt, m.CoughUntil) = (null, 0, 0, 0, 0);
         (m.Dual, m.Changed, m.DualAt, m.PairLoadAt) = (false, true, -100000, -1);
         (m.AimedUntil, m.HookUntil, m.DecoyAt, m.RollLoads, m.DazedUntil) = (0, 0, -1, false, 0);
@@ -286,6 +288,7 @@ internal sealed partial class Arena
         if (!creature) m.Capsules = 0;
         (m.BornAt, m.WalkSince, m.StillSince, m.SentAt, m.Last, m.Still) = (now, now, now, now, place, place);
         m.Spawn(new Actor { Slot = m.OwnSlot, Generation = m.Life, Position = place, MovedAt = now, SpawnedAt = now,
+            Lasting = m.Who.Coins.FirstOrDefault(c => c.Kind == Coin.CreatureTime).Level, Keeping = m.Who.Coins.FirstOrDefault(c => c.Kind == Coin.CreatureMinimum).Level,
             ProtectedUntil = now + Actor.SpawnProtection(creature, m.Guard), Tougher = (int)MathF.Round(m.Full * 100 / (creature ? m.Form!.Health : m.Who.Health)) - 100,
             Prefab = creature ? $"Character/BOW/{name}/Prefab/PREF_BOW_{name}.pfb" : $"Character/Player/{name}/Prefab/PREF_Pl_{name}.pfb" });
         if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] spawns as {name}");
@@ -317,6 +320,7 @@ internal sealed partial class Arena
             if (now - m.BornAt < 1300 && (word != 0 || step > 0.01f)) Fault("acts during the transformation", m, $"{word:x}");
             if ((word & 0x600) != 0 && now < m.StunnedUntil - 40) Fault("walks while it is thrown", m, $"{m.StunnedUntil - now} ms");
             if ((word & 0x600) != 0 && (word & 0x34) == 0 && now < m.BusyUntil - 40 && m.Doing is { Walking: false }) Fault("walks during an attack", m, $"{m.Doing.Name}, {m.BusyUntil - now} ms");
+            if (now < m.HeldUntil - 40 && step / seconds > 0.6f) Fault("moves during an execution", m, $"{step / seconds:0.0} m/s, {m.HeldUntil - now} ms left");
             if (word == 0 && (now > m.BusyUntil || now < m.StunnedUntil) && now - m.ThrownAt > 100 && step / seconds > 0.6f) Fault("slides without walking", m, $"{step / seconds:0.0} m/s");
         }
         m.Moved += (long)(step * 1000);
@@ -499,7 +503,7 @@ internal sealed partial class Arena
         else if (m.Sidearm) { m.Pistol--; m.Count("pistol shots"); } else m.Rounds--;
         var ray = (c.Aim - c.Eye) * (1 / Math.Max(0.01f, (c.Aim - c.Eye).Length));
         var atMine = m.Brain.State == "shooting a landmine" && m.Brain.Goal.Contact?.Actor is { } chosen && Off(chosen.Position + new Vec3(0, Perception.ChestHeight, 0) - c.Eye, ray) > 0.3f;
-        if (!atMine && m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
+        if (!atMine && m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && aimed.Protected(now + 50)) { m.Count("shots at protected"); if (now + 50 < aimed.ProtectedUntil && !Begun(aimed)) Fault("shoots at a protected enemy", m, $"{aimed.ProtectedUntil - now} ms left"); }
         if (Skill.Level(m.Level).Ruthless && m.Brain.State is ("fighting" or "breaking away") && m.Brain.Goal.Contact is { Creature: false, Visible: true } foe)
         {
             var off = Off(Aim.Expected(foe, m.Brain.Hands.Lead(0), c.Eye) + new Vec3(0, foe.Head ? Perception.HeadHeight - Perception.ChestHeight : 0, 0) - c.Eye, ray);
@@ -600,7 +604,7 @@ internal sealed partial class Arena
         if (now - m.HeavyAt < 1000) Fault("fires while drawing", m, heavy.Name);
         if ((c.WeaponSync >> 8 & 0xff) != 3) Fault("fires another weapon than the one in the hand", m, $"{c.WeaponSync:x8}");
         if (heavy.Shell > 0 != (c.Shell != m.ShellBefore)) Fault("puts down the wrong thing", m, $"{heavy.Name}: {c.Shell:x}");
-        if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && now + 50 < aimed.ProtectedUntil) Fault("shoots at a protected enemy", m, heavy.Name);
+        if (m.Brain.Goal.Contact?.Actor is { Alive: true } aimed && now + 50 < aimed.ProtectedUntil && !Begun(aimed)) Fault("shoots at a protected enemy", m, heavy.Name);
         if (m.Foe is null || now - m.FoeAt < 180) Fault("fires a super weapon by reflex", m, $"{heavy.Name}, {now - m.FoeAt} ms after it came into view");
         if (m.Brain.Goal.Contact is { Left: > 0 } weak && weak.Left < weak.Actor.MaxHealth * 0.3f && heavy.Blast == 0) Fault("wastes a super weapon", m, $"{weak.Left} of {weak.Actor.MaxHealth} left");
         m.Waited.Add((int)(now - m.FoeAt));
@@ -796,6 +800,7 @@ internal sealed partial class Arena
         if (c.Hold) { if (now - m.HeldAt > 200) m.HeldFrom = now; m.HeldAt = now; }
         m.Energy = Math.Min(100, m.Energy + (now - m.EnergyAt) / 1000f * form.Energy);
         m.EnergyAt = now;
+        m.Left = Math.Min(m.Left, m.Full * m.Own!.Limit(now));
         if (now - m.BornAt > 120000) { Kill(null, m); return; }
         var pressed = c.CreatureActions & ~m.Word & 0x34;
         var walking = (m.Word & 0x600) != 0;
@@ -860,7 +865,7 @@ internal sealed partial class Arena
                 } && MathF.Abs(line.Y) < 2;
                 if (verbose && a.Use == Use.Combo) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {a.Name} at {o.OwnSlot}: {line.Flat:0.0} m, off {off:0.0}, up {line.Y:0.0}, {(hit ? "hit" : "miss")}");
                 if (hit) { m.Count(a.Name + " hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Explode ? (int)blast : enraged ? a.Damage * 3 / 2 : a.Damage, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0);
-                    if (a.Name == "pounce" && o.Own is { Alive: true } && o.Life is var held) timers.Add((now + 500, () => { if (o.Life == held && o.Own is { Alive: true }) Damage(m, o, 150, false); })); }
+                    if (a.Name == "pounce" && o.Own is { Alive: true } && o.Life is var held) timers.Add((now + 500, () => { if (o.Life == held && o.Own is { Alive: true }) Damage(m, o, 150, false, m.Life == life && m.Own is { Alive: true }); })); }
             }
             if (a.Use == Use.Explode) { m.Count($"explosions that hit {members.Count(o => o != m && (o.Last - m.Last).Flat < 2.3f && o.Own is not null && o.SafeUntil <= now)}"); Kill(null, m); }
         }));
@@ -1011,10 +1016,8 @@ internal sealed partial class Arena
         {
             if (m.Life != life || m.Own is not { Alive: true } || m.Action != action || hit.Own is not { Alive: true } || (hit.Last - m.Last).Flat > 2) return;
             m.Count("rush hits");
-            Damage(m, hit, 480, true);
-            if (hit.Own is { Alive: true }) return;
-            m.Count("rush kills");
-            m.StillSince = m.BusyUntil = m.ReadyAt = now + Form.RushKill;
+            Damage(m, hit, 480, true, true);
+            if (hit.Own is not { Alive: true }) m.Count("rush kills");
         }));
     }
 
@@ -1030,6 +1033,8 @@ internal sealed partial class Arena
         m.Strike(stun);
     }
 
+    private bool Begun(Actor aimed) => members.FirstOrDefault(m => m.Own == aimed) is { } m && m.HeldUntil > 0 && now - (m.HeldUntil - m.HeldFor) < 100;
+
     private void Damage(Member from, Member to, int damage, bool heavy, bool held = false, long word = 0)
     {
         if (now < to.SafeUntil) return;
@@ -1040,11 +1045,18 @@ internal sealed partial class Arena
             foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
             return;
         }
+        if (to.Form is not null && to.Own is { } fading) to.Left = Math.Min(to.Left, to.Full * fading.Limit(now));
         if (from.Play is { } play) play.Damage += (long)Math.Min(damage, to.Left);
         to.Left = !to.Tough ? to.Left - damage : to.Left > 50 ? Math.Max(to.Left - damage, 50) : to.Left;
-        if (to.Own is { } hurt) hurt.Taken += damage;
+        if (to.Own is { } hurt) { hurt.Fade(now); hurt.Taken += damage; }
         foreach (var m in members) m.Tell(from.OwnSlot, to.OwnSlot, damage);
-        if (to.Left <= 0) { Kill(from, to, held && to.Form is null); return; }
+        if (to.Left <= 0)
+        {
+            var grabbed = held && to.Form is null;
+            Kill(from, to, grabbed);
+            if (grabbed) Execute(from);
+            return;
+        }
         if (heavy && to.Form is null) to.Tell((int)to.Left);
         var thrown = (heavy || word != 0) && !(to.Tough && word is not (Current or Flash));
         if (thrown && to.Form is not null) { if (heavy) Throw(to); }
@@ -1056,10 +1068,20 @@ internal sealed partial class Arena
         }
     }
 
+    private void Execute(Member m)
+    {
+        if (m.Form?.Abilities.FirstOrDefault(a => a.Execution > 0) is not { } a) return;
+        m.Count("executions");
+        m.StillSince = m.BusyUntil = m.ReadyAt = m.HeldUntil = now + a.Execution;
+        m.Own!.ProtectedUntil = Math.Max(m.Own.ProtectedUntil, now + a.Guarded);
+        m.HeldFor = a.Execution;
+        m.Execute();
+    }
+
     private void Throw(Member m)
     {
         m.Last += new Vec3(random.NextSingle() - 0.5f, 0, random.NextSingle() - 0.5f);
-        (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.Raised, m.AimedUntil, m.HookUntil, m.RollLoads) = (0, now, now, now, 0, 0, 0, false);
+        (m.Word, m.WalkSince, m.BusyUntil, m.ThrownAt, m.Raised, m.AimedUntil, m.HookUntil, m.RollLoads, m.HeldUntil) = (0, now, now, now, 0, 0, 0, false, 0);
         m.Action++;
         var heavy = random.Next(4) == 0;
         var time = Stun.OfCreature(heavy ? 3002 : 3001, m.Form!.Name);
