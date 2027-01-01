@@ -2,7 +2,7 @@ namespace ReVerse.Bots;
 
 internal sealed class Brain
 {
-    private const int HerbHealth = 200, AmmoBox = 40;
+    private const int HerbHealth = 200;
 
     private readonly IWorld world;
     private readonly NavMap[] maps;
@@ -101,7 +101,7 @@ internal sealed class Brain
         if (victim != world.OwnSlot) return;
         if (world.Own is { } self && self.Protected(time)) damage = 0;
         health -= damage;
-        creature.Hurt(damage, time);
+        creature.Hurt(damage);
         if (attacker == victim) return;
         human.Hurt();
         alarm |= decision.Current.Contact?.Actor.Slot != attacker;
@@ -126,7 +126,7 @@ internal sealed class Brain
         {
             case Item.Virus: capsules = Math.Min(capsules + 1, 2); break;
             case Item.Herb: health = Math.Min(maxHealth, health + HerbHealth); break;
-            case Item.Ammo: hands.Found(AmmoBox); break;
+            case Item.Ammo: hands.Found(); break;
         }
     }
 
@@ -204,7 +204,7 @@ internal sealed class Brain
                 if (decision.Update(now, motor.Position, new(self.Creature, share,
                     hands.Dual || hands.Stance || hands.HeavyOut || human.Pistol ? hands.Full : hands.RifleRounds,
                     hands.Reserve, capsules, !hands.SidearmFails, hands.Full, now - spawnedAt < 15000, hands.Heavy is not null,
-                    keen * Math.Clamp(1 - (now - spawnedAt) / 15000f, 0, 1)), motor, alarm))
+                    keen * Math.Clamp(1 - (now - spawnedAt) / 15000f, 0, 1), hands.Who.Primary.Most), motor, alarm))
                     if (self.Creature) creature.Switch(); else human.Switch();
                 alarm = false;
             }

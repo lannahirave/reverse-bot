@@ -9,7 +9,7 @@ internal readonly record struct Choice(Goal Goal, float Score, Contact? Contact 
     public bool Same(Choice other) => Goal == other.Goal && Spot == other.Spot && Contact?.Actor.Slot == other.Contact?.Actor.Slot;
 }
 
-internal readonly record struct Condition(bool Creature, float Health, int Rounds, int Reserve, int Capsules, bool Sidearm, int Magazine = 30, bool Fresh = false, bool Armed = false, float Keen = 0);
+internal readonly record struct Condition(bool Creature, float Health, int Rounds, int Reserve, int Capsules, bool Sidearm, int Magazine = 30, bool Fresh = false, bool Armed = false, float Keen = 0, int Most = 120);
 
 internal sealed class Decision(IWorld world, Perception perception, Skill skill, Temper temper)
 {
@@ -112,7 +112,7 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
             if (what == 0 || what > 21 || spot >= map.Items.Length) continue;
             var (kind, place) = map.Items[spot];
             if (what == IWorld.FakeVirus) kind = Decoys.Contains(spot) ? Item.None : Item.Virus;
-            if (!(kind switch { Item.Herb => self.Health < 0.8f, Item.Virus => self.Capsules < 2, Item.Ammo => self.Reserve < 90, _ => false })) continue;
+            if (!(kind switch { Item.Herb => self.Health < 0.8f, Item.Virus => self.Capsules < 2, Item.Ammo => self.Reserve < self.Most * 3 / 4, _ => false })) continue;
             var distance = (place - position).Flat + MathF.Abs(place.Y - position.Y) * 2;
             if (spot == Current.Spot) distance -= Margin;
             if (distance > skill.Items || motor.GaveUp(place, now)) continue;
@@ -126,8 +126,8 @@ internal sealed class Decision(IWorld world, Perception perception, Skill skill,
                     Better(ref capsule, new(Goal.Capsule, (self.Capsules == 0 ? 56 : 46) + (skill.Ruthless ? 20 : 0) - distance * 0.7f - 30 * threat + eager, null, spot));
                     break;
                 case Item.Ammo:
-                    var need = Math.Clamp(1 - (self.Rounds + self.Reserve) / (self.Magazine * 2.3f), 0, 1);
-                    Better(ref ammo, new(Goal.Ammo, 20 + 60 * need - distance * 0.6f - 20 * threat * (1 - need) + eager / 2
+                    var need = Math.Clamp(1 - (self.Rounds + self.Reserve) / ((self.Magazine + self.Most) * 0.46f), 0, 1);
+                    Better(ref ammo, new(Goal.Ammo, 20 + 60 * need - distance * 0.6f - 20 * threat * (1 - need) + eager / 2 + 15 * Math.Max(0, 1 - distance / 6)
                         + (self.Fresh && threat < 0.3f ? 12 : 0), null, spot));
                     break;
             }

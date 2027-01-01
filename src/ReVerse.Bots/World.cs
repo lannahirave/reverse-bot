@@ -71,6 +71,7 @@ internal interface IWorld
     int OwnSlot { get; }
     bool Fighting { get; }
     bool Ended { get; }
+    long EndsAt { get; }
 
     IReadOnlyDictionary<int, int> Items { get; }
     const int FakeVirus = 6;

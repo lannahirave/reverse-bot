@@ -19,6 +19,7 @@ internal sealed partial class Arena
         public int OwnSlot => slot;
         public bool Fighting => arena.now > 1500;
         public bool Ended => false;
+        public long EndsAt => arena.end - arena.now <= 60000 ? arena.end : -1;
         public IReadOnlyDictionary<int, int> Items => arena.items;
         public IReadOnlyList<Mine> Mines => arena.mines;
         public Scoreboard Board => arena.board;
@@ -97,7 +98,8 @@ internal sealed partial class Arena
         public float Looking, Pace;
         public long DazedUntil;
         public bool Tough => Form is null && (Who.First.Kind == SkillKind.Armor && (Skills & 1) != 0 || Who.Second.Kind == SkillKind.Armor && (Skills & 0x10) != 0);
-        public long ThrownAt = -10000, SpawnAt, BornAt, SafeUntil, BusyUntil, ReloadAt = -1, WalkSince, StillSince, SentAt;
+        public long ThrownAt = -10000, SpawnAt, BornAt, DodgedAt = -10000, BusyUntil, ReloadAt = -1, WalkSince, StillSince, SentAt;
+        public long SafeUntil => arena.now - DodgedAt is >= 280 and < 740 ? DodgedAt + 740 : 0;
         public ushort Word;
         public byte TriggerId;
         public int Fire = -1;
@@ -134,7 +136,7 @@ internal sealed partial class Arena
     private readonly Scoreboard board = new();
     private readonly bool verbose;
     private readonly TextWriter output;
-    private long now;
+    private long now, end = long.MaxValue;
 
     private readonly Survivor[] characters;
     public static bool Humans { get; set; }
@@ -148,7 +150,7 @@ internal sealed partial class Arena
         for (var i = 0; i < bots; i++)
         {
             var slot = i;
-            var member = members[i] = new Member(this, i) { Brain = null!, Walls = new int[bots + map.Items.Length], Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3, Level = versus >= 0 && i % 2 == side ? versus : skill, Measured = Focus is null || i % 4 < 2, Tried = tried is not null && i % (Focus is null ? 2 : 4) == side };
+            var member = members[i] = new Member(this, i) { Brain = null!, Walls = new int[bots + map.Items.Length], Guard = i % 2 == 0 ? 0 : 1 + i / 2 % 3, Level = versus >= 0 && i % 2 == side ? versus : skill, Measured = Focus is null || i % 4 < 2, Tried = tried is not null && (versus >= 0 ? i % 2 != side : i % (Focus is null ? 2 : 4) == side) };
             member.Brain = new Brain(member, [map], member.Level, seed * 100 + i, text => { if (verbose) output.WriteLine($"{now / 1000f,8:0.00} [{slot}] {text}"); }, member.Tried ? Changed(Skill.Level(member.Level), tried!.Split('|')[0]) : tried?.Split('|') is [_, var rest] ? Changed(Skill.Level(member.Level), rest) : null);
         }
         supply = new Supply(map.Name);
@@ -172,6 +174,7 @@ internal sealed partial class Arena
         foreach (var m in members) Spawn(m);
         var thinking = new Stopwatch();
         var commands = 0L;
+        end = seconds * 1000L;
         for (now = 0; now < seconds * 1000L; now += 8)
         {
             foreach (var timer in timers.Where(t => t.At <= now).ToArray()) { timers.Remove(timer); timer.Run(); }
@@ -320,6 +323,7 @@ internal sealed partial class Arena
         if (m.Own is { } own && now - own.MovedAt >= 100 && step >= 0)
         {
             var elapsed = now - own.MovedAt;
+            own.Heading = c.Facing;
             if ((c.Position - own.Position).Length > 0.002f)
             {
                 own.Velocity = elapsed < 1000 ? (c.Position - own.Position) * (1000f / elapsed) * 0.5f + own.Velocity * 0.5f : default;
@@ -409,7 +413,7 @@ internal sealed partial class Arena
                 var side = MathF.Abs(Angle.Wrap(c.MoveHeading - m.Faced)) / (MathF.PI / 2) % 1;
                 (m.RollAt, m.RollFrom, m.RollBody, m.RollLength) = (now, m.Before, m.Faced, 5.28f * MathF.Sqrt((1 - side) * (1 - side) + side * side));
             }
-            if (c.Trigger == Trigger.Dodge) { m.Dodges++; m.DecoyAt = -1; (m.SafeUntil, m.ReloadAt, m.PairLoadAt) = (now + 450, -1, -1); m.RollLoads = m.Who.Name == "Claire" && m.Sidearm; }
+            if (c.Trigger == Trigger.Dodge) { m.Dodges++; m.DecoyAt = -1; (m.DodgedAt, m.ReloadAt, m.PairLoadAt) = (now, -1, -1); m.RollLoads = m.Who.Name == "Claire" && m.Sidearm; }
             if (c.Trigger == Trigger.Attack && (int)(c.Spread >> 12 & 15) != m.Fire)
             {
                 m.Fire = (int)(c.Spread >> 12 & 15);
@@ -451,7 +455,7 @@ internal sealed partial class Arena
             if (kind == Item.Virus) m.Capsules++;
             if (kind == Item.Herb) m.Left = Math.Min(m.Full, m.Left + 200);
             m.Take(kind);
-            if (kind == Item.Ammo) { m.Carried += 40; m.Carry(m.Carried); }
+            if (kind == Item.Ammo) { m.Carried = Math.Min(m.Carried + m.Who.Primary.Box, m.Who.Primary.Most); m.Carry(m.Carried); }
         }
     }
 
@@ -855,7 +859,8 @@ internal sealed partial class Arena
                     _ => line.Flat < 1.9f && off < 0.9f
                 } && MathF.Abs(line.Y) < 2;
                 if (verbose && a.Use == Use.Combo) output.WriteLine($"{now / 1000f,8:0.00} [{m.OwnSlot}] {a.Name} at {o.OwnSlot}: {line.Flat:0.0} m, off {off:0.0}, up {line.Y:0.0}, {(hit ? "hit" : "miss")}");
-                if (hit) { m.Count("melee hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Combo ? form.Rank == 1 ? 148 : 120 : a.Use == Use.Explode ? (int)blast : 200, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0); }
+                if (hit) { m.Count(a.Name + " hits"); Damage(m, o, a.Grab > 0 ? a.Grab : a.Use == Use.Explode ? (int)blast : enraged ? a.Damage * 3 / 2 : a.Damage, true, a.Grab > 0, a.Use == Use.Combo && m.Blow == a.Blows ? Fall : 0);
+                    if (a.Name == "pounce" && o.Own is { Alive: true } && o.Life is var held) timers.Add((now + 500, () => { if (o.Life == held && o.Own is { Alive: true }) Damage(m, o, 150, false); })); }
             }
             if (a.Use == Use.Explode) { m.Count($"explosions that hit {members.Count(o => o != m && (o.Last - m.Last).Flat < 2.3f && o.Own is not null && o.SafeUntil <= now)}"); Kill(null, m); }
         }));
@@ -1028,6 +1033,7 @@ internal sealed partial class Arena
     private void Damage(Member from, Member to, int damage, bool heavy, bool held = false, long word = 0)
     {
         if (now < to.SafeUntil) return;
+        if (now - to.DodgedAt < 280) damage = (damage + 1) / 2;
         if (to.Own is { } body && body.Protected(now))
         {
             from.Count("hits on protected");

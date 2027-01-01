@@ -46,7 +46,7 @@ internal static class Program
         foreach (var survivor in Survivor.All)
             jobs.Add(output => { output.WriteLine(survivor.Name); return new Arena(maps.First(m => m.Name == "rpd"), 3, 4, 1, false, [survivor], output).Run(seconds); });
 
-        var failed = (ConnectionCheck.Run() == 0 ? 0 : 1) + MineCheck.Run(Console.Out) + CoinCheck.Run(Console.Out) + ScoreCheck.Run(Console.Out) + HeavyCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + StunCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + AimCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps"));
+        var failed = (ConnectionCheck.Run() == 0 ? 0 : 1) + MineCheck.Run(Console.Out) + CoinCheck.Run(Console.Out) + ScoreCheck.Run(Console.Out) + HeavyCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + StunCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + AimCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + CreatureCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps")) + AmmoCheck.Run(Console.Out, Path.Combine(AppContext.BaseDirectory, "maps"));
         Parallel.ForEach(jobs, job =>
         {
             var output = new StringWriter();
@@ -59,7 +59,7 @@ internal static class Program
                 if (result != 0) failed++;
             }
         });
-        Console.WriteLine(failed == 0 ? $"ALL PASS ({jobs.Count + 7} checks)" : $"{failed} OF {jobs.Count + 7} CHECKS FAILED");
+        Console.WriteLine(failed == 0 ? $"ALL PASS ({jobs.Count + 8} checks)" : $"{failed} OF {jobs.Count + 8} CHECKS FAILED");
         return failed == 0 ? 0 : 1;
     }
 

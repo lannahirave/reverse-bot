@@ -156,7 +156,7 @@ internal sealed class Hands(Skill skill, Random random)
                 if (!sidearm) Reserve += Math.Min(-rounds, rifle);
         }
         if (exact && sidearm == Sidearm) Interrupt(now);
-        if (exact && !sidearm && rounds > rifle + (Full == 1 && now - shotAt > 1000 ? 0 : 1)) Reserve = Math.Max(Reserve - (rounds - rifle), 0);
+        if (exact && !sidearm && rounds > rifle + (now - shotAt > 1000 ? 0 : 1)) Reserve = Math.Max(Reserve - (rounds - rifle), 0);
         var held = exact ? rounds : (sidearm ? pistol : rifle) + rounds;
         if (sidearm) pistol = Math.Clamp(held, 0, PistolFull);
         else rifle = Math.Clamp(held, 0, Full);
@@ -222,7 +222,7 @@ internal sealed class Hands(Skill skill, Random random)
     }
 
     public void Carried(int rounds) => Reserve = Math.Max(rounds, 0);
-    public void Found(int rounds) => Reserve += rounds;
+    public void Found() => Reserve = Math.Min(Reserve + who.Primary.Box, who.Primary.Most);
 
     public void Tick(long now)
     {

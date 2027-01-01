@@ -26,6 +26,8 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
     private readonly List<int> decoys = [];
     private int decoySpot = -1;
     private long decoyUntil, decoyAgain, decoyAt = -1;
+    private readonly Dictionary<int, long> aimedAt = [];
+    private const int Threat = 350;
     private Mine? mine;
     private long mineAt;
     private readonly Dictionary<Mine, (int Shots, float Seconds)> tried = [];
@@ -45,6 +47,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         (spot, running, nextSpot, arrivedAt, patrolling, hurt) = (null, false, 0, -1, false, false);
         (prey, preyUntil, preyAgain, toughUntil, comboUntil, trappedAt, choseAt, anchorUntil, pistol) = (null, 0, 0, 0, 0, -100000, -100000, 0, false);
         HealsAt = -1;
+        aimedAt.Clear();
         decoys.Clear();
         (decoySpot, decoyUntil, decoyAgain, decoyAt) = (-1, 0, 0, -1);
         (mine, mineAt) = (null, 0);
@@ -65,6 +68,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         ChooseGun(choice, now);
         if (hands.Heavy is not null) ChooseHeavy(choice, now); else carried = null;
         if (hands.Draw(empty || pistol, now)) log(empty ? "the rifle is empty: drawing the pistol" : pistol ? "the pistol is better here" : "back to the rifle");
+        if (skill.Early > 0 && Aimed(now) is { } shooter && !hands.Stance && !hands.HeavyOut && hands.CanDodge(now) && hands.Charged(now) >= skill.Early && TryDodge(now, shooter)) return Dodge(now, shooter, seconds);
         if (choice.Goal is not (Goal.Fight or Goal.Escape) && hands.CanDodge(now)
             && perception.Contacts.FirstOrDefault(c => c.Creature && c.Visible && (c.Place - motor.Position).Flat < 2.5f && now - c.Since > skill.Reaction) is { } grabber
             && random.NextSingle() < skill.Dodge * seconds * 8 && TryDodge(now, grabber)) return Dodge(now, grabber, seconds);
@@ -396,6 +400,20 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
 
     private bool Arrived(Vec3 place) => (place - motor.Position).Flat < 0.4f || motor.Arrived;
 
+    private Contact? Aimed(long now)
+    {
+        Contact? longest = null;
+        foreach (var c in perception.Contacts)
+        {
+            var line = motor.Position - c.Place;
+            if (!c.Visible || c.Creature || line.Flat > 20 || c.Actor.Velocity.Flat > 3 && now - c.Actor.MovedAt < 250
+                || MathF.Abs(Angle.Wrap(line.Heading - c.Actor.Heading)) > 0.05f + 0.4f / Math.Max(line.Flat, 1)) { aimedAt.Remove(c.Actor.Slot); continue; }
+            if (!aimedAt.TryGetValue(c.Actor.Slot, out var since)) aimedAt[c.Actor.Slot] = since = now;
+            if (now - since >= Threat && (longest is null || since < aimedAt[longest.Actor.Slot])) longest = c;
+        }
+        return longest;
+    }
+
     private bool TryDodge(long now, Contact c)
     {
         var away = Angle.Wrap((c.Place - motor.Position).Heading + MathF.PI);
@@ -422,6 +440,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
         var others = perception.Contacts.Where(o => o != c && o.Sure(now) > 0.5f).ToArray();
         var here = motor.Position;
         var exposed = now - c.HurtAt < 1500;
+        var near = now < anchorUntil && (here - anchor).Flat < leash * 2;
         spot = Best(exposed ? 6 : 4, 26, Value) ?? Best(12, 40, Value);
         running = !hands.Dual && spot is { } s && (s - here).Flat > (exposed ? 2 : 3.2f) && !(c.Creature && (c.Place - here).Flat < 7);
 
@@ -433,7 +452,7 @@ internal sealed class HumanTactics(Perception perception, Motor motor, Hands han
             if ((p - here).Flat < 0.8f) score -= skill.Ruthless ? 15 : 6;
             var side = Vec3.Along(line.Heading + MathF.PI / 2) * 1.3f;
             if (!Perception.CanSee(motor.Map, p + side, c.Place) || !Perception.CanSee(motor.Map, p + side * -1, c.Place)) score += 9;
-            if (now < anchorUntil) score -= Math.Max(0, (p - anchor).Flat - leash) * 3;
+            if (near) score -= Math.Max(0, (p - anchor).Flat - leash) * 3;
             foreach (var o in others) if (Perception.CanSee(motor.Map, p, o.Place)) score -= 7;
             return score + random.NextSingle() * 6;
         }

@@ -134,6 +134,18 @@ internal static class ConnectionCheck
         jill.Magazine(false, false, -1, 30_100);
         jill.Tick(34_000);
         expect(rounds < 29 && jill.Rounds > rounds, $"a shot taken back does not break off the rifle's reload ({rounds}, then {jill.Rounds})");
+        foreach (var (since, left) in new[] { (1200, 0), (300, 1) })
+        {
+            var last = Fresh("Jill");
+            for (var i = 0; i < 5; i++) Shot(last, 10_000 + i * 2000);
+            last.Tick(20_000);
+            last.Shoot(20_000);
+            last.Tick(20_200);
+            last.Carried(1);
+            last.Reload(20_250);
+            last.Magazine(false, true, last.Rounds + 1, 20_000 + since);
+            expect(last.Reserve == left, $"one round more {since} ms after a shot: {last.Reserve} left to carry");
+        }
         Hands Emptied(string who, bool sidearm, int shots)
         {
             var hands = Fresh(who);

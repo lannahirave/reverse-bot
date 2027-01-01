@@ -1,6 +1,7 @@
 namespace ReVerse.Bots;
 
-internal sealed record Gun(string Name, int Type, int Index, int Magazine, bool Automatic, int Interval = 420, float Ideal = 9, float Far = 18, int Load = 2600, int Rapid = 0, bool Flies = false);
+internal sealed record Gun(string Name, int Type, int Index, int Magazine, bool Automatic, int Interval = 420, float Ideal = 9, float Far = 18, int Load = 2600, int Rapid = 0, bool Flies = false,
+    int Most = 120, int Box = 40, long Ammunition = 0x1000002);
 
 internal sealed record Heavy(string Name, int Type, int Item, int Index, float Speed, Gun Gun, int Shell = 0, float Drop = 0, float Blast = 0)
 {
@@ -92,16 +93,16 @@ internal sealed record Survivor(string Name, int Type, string[] Prefab, int Heal
     private static readonly Gun VP70 = new("VP70", 256, 2, 12, false, 320), QuickDraw = new("Quickdraw Army", 512, 3, 9, false, 600, Rapid: 150),
         MUP = new("MUP", 768, 4, 16, false), USW = new("USW", 1024, 5, 16, false), Broom = new("Broom Hc", 1280, 6, 9, false),
         SamuraiEdge = new("Samurai Edge", 1536, 7, 15, false), Glock = new("Glock 17", 2048, 9, 17, false, 267, 8, Load: 950),
-        M45 = new("M45A1", 2304, 10, 7, false, 500), W870 = new("W870", 20480, 25, 4, false, 985, 5, 12), MQ11 = new("MQ11", 24576, 35, 50, true, Ideal: 7, Far: 15),
-        M4 = new("M4", 24832, 36, 30, true), LE5 = new("LE5", 25088, 37, 32, true, Ideal: 7, Load: 2020), AKM = new("AKM", 25344, 38, 30, true, Load: 2020),
-        Crossbow = new("Crossbow", 33024, 62, 1, false, 1000, 11, 22, 500, Flies: true), M110 = new("M110", 33536, 64, 6, false, 384, 14, 32, 1300),
-        PKM = new("PKM", 33792, 65, 100, true, Ideal: 7, Far: 22, Load: 3250);
+        M45 = new("M45A1", 2304, 10, 7, false, 500), W870 = new("W870", 20480, 25, 4, false, 985, 5, 12, Most: 16, Box: 6, Ammunition: 0x1000001), MQ11 = new("MQ11", 24576, 35, 50, true, Ideal: 7, Far: 15, Most: 150),
+        M4 = new("M4", 24832, 36, 30, true), LE5 = new("LE5", 25088, 37, 32, true, Ideal: 7, Load: 2020, Most: 128), AKM = new("AKM", 25344, 38, 30, true, Load: 2020),
+        Crossbow = new("Crossbow", 33024, 62, 1, false, 1000, 11, 22, 500, Flies: true, Most: 24, Box: 6, Ammunition: 0x100000a), M110 = new("M110", 33536, 64, 6, false, 384, 14, 32, 1300, Most: 24, Box: 10),
+        PKM = new("PKM", 33792, 65, 100, true, Ideal: 7, Far: 22, Load: 3250, Most: 200, Box: 120);
 
     private static SurvivorSkill Blow(string name, int damage, int busy = 1300, Coin faster = 0) => new(name, SkillKind.Melee, 7, 1, busy, [(busy, 1)], damage, Faster: faster);
 
     public static readonly Survivor[] All =
     [
-        new("Leon", 1, ["Leon"], 600, 3, 8000, VP70, W870, 8,
+        new("Leon", 1, ["Leon"], 600, 3, 8000, VP70, W870, 4,
             Blow("Kick", 450, 850), new("Dual Wield", SkillKind.Dual, 12, 0, 0, [], Faster: Coin.DualWieldRecharge),
             [1, 0, 0, new object?[] { 0, 1, 0, 0, 3, 2 }, new object?[] { 2, 37 }, new object?[] { 256, 20480 }, 65534, 65534],
             [(Coin.DualWieldRecharge, 2), (Coin.Health, 3), (Coin.AutoHeal, 2), (Coin.Stamina, 3), (Coin.CreatureHealth, 3), (Coin.CreatureDamage, 3), (Coin.CreatureMinimum, 3)]),
